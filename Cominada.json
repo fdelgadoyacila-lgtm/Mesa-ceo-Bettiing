@@ -1,0 +1,21 @@
+{
+  "selecciones": [
+    {
+      "deporte": "Fútbol",
+      "evento": "Equipo A vs Equipo B",
+      "fecha": "2026-12-12 20:00",
+      "mercado": "1X2",
+      "seleccion": "Equipo A",
+      "cuota": "1,85",
+      "cuotas_mercado": [1.85, 3.60, 4.20]
+    },
+    {
+      "deporte": "Tenis",
+      "evento": "Jugador C vs Jugador D",
+      "fecha": "2026-12-13",
+      "mercado": "Ganador del partido",
+      "seleccion": "Jugador C",
+      "cuota": 1.60
+    }
+  ]
+}
