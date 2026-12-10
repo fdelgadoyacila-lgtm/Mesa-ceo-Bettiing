@@ -68,13 +68,16 @@ BUSQUEDA_NORMAL_CANDIDATOS = 12
 
 # Tope duro de todo el programa, desde el arranque hasta el informe.
 TIEMPO_MAX_TOTAL = 170
-# Segundos de cada llamada a un modelo, y tope solo del debate.
-TIMEOUT_LLAMADA_IA = 40
+# Segundos de cada intento a un modelo. 30 s deja sitio a un respaldo dentro de la ronda.
+TIMEOUT_INTENTO_IA = 30
+TIMEOUT_LLAMADA_IA = 30
 TIEMPO_MAX_DEBATE = 120
 # Un modelo de reserva no arranca si queda menos de esto: evita otra espera de 40 s.
 TIEMPO_MIN_RESPALDO = 12
 TIMEOUT_DEBATE = TIMEOUT_LLAMADA_IA
 ESPERA_REINTENTO_DEBATE = 3
+# Un 503 del primer modelo de Gemini se reintenta una sola vez, y solo si queda tiempo.
+ESPERA_REINTENTO_GEMINI = 2
 # Presupuesto fijo por etapa. 15 + 65 + 65 deja margen dentro de los 170 s.
 TIEMPO_MAX_ESPN = 15
 TIEMPO_RONDA_1 = 65
@@ -100,22 +103,22 @@ URL_OPENROUTER = "https://openrouter.ai/api/v1"
 # Lista de modelos por proveedor. Un 429 o un 5xx se reintenta una vez y sigue
 # el siguiente. Un 400, 404, 413 u otro 4xx (salvo 401 y 403) pasa al siguiente
 # sin reintentar el mismo. 401 y 403 saltan el proveedor.
-# El lite va primero: en una corrida real los dos anteriores fallaron y este respondió.
-# Si el primero responde 503, se prueba el siguiente enseguida, sin reintentar.
+# El 404 de gemini-2.5-flash-lite pedía usar gemini-3.5-flash-lite.
+# Un 503 del primero se reintenta 2 s; si sigue, pasa al siguiente.
 MODELOS_GEMINI = [
+    "gemini-3.5-flash-lite",
     "gemini-flash-lite-latest",
-    "gemini-2.5-flash-lite",
     "gemini-flash-latest",
 ]
 MODELOS_GROQ = [
     "openai/gpt-oss-120b",
     "openai/gpt-oss-20b",
 ]
-# Variantes :free vigentes en OpenRouter el 2026-12-10.
+# Gemma primero: responde más rápido. Nemotron al final, por si el primero falla.
 # Si desaparecen: https://openrouter.ai/collections/free-models
 MODELOS_OPENROUTER = [
-    "nvidia/nemotron-3-ultra-550b-a55b:free",
     "google/gemma-4-31b-it:free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
 ]
 
 # Rol de cada modelo. Analizan toda la combinada; en la ronda 2 argumentan desde aquí.

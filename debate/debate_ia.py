@@ -42,7 +42,7 @@ class Reloj:
         return self.queda() <= 0
 
     def timeout_llamada(self):
-        return max(0.1, min(config.TIMEOUT_LLAMADA_IA, self.queda()))
+        return max(0.1, min(config.TIMEOUT_INTENTO_IA, max(0.0, self.queda())))
 
 
 def _modo_simulado():
@@ -989,6 +989,7 @@ def ejecutar_debate(combinada, contexto, transporte=None, presupuesto=None):
     }
 
     listas = _listas_para_consenso(ronda1, ronda2, catalogo)
+    resultado["aviso"] = _aviso_incompleto(ronda1, ronda2)
     consenso = armar_consenso(catalogo, listas)
     if consenso is None:
         if not tiempo_agotado:
@@ -1054,6 +1055,32 @@ def _es_sobrecarga(codigo):
     return codigo == 429 or codigo >= 500
 
 
+def _cabe_reintento_gemini(reloj):
+    if reloj is None:
+        return True
+    return reloj.queda() >= config.ESPERA_REINTENTO_GEMINI + 1
+
+
+def _ejecutar_con_reloj(transporte, copia, mensajes, segundos):
+    """El intento no pasa de `segundos` de reloj, aunque el socket siga abierto."""
+    caja = {}
+
+    def trabajo():
+        try:
+            caja["texto"] = transporte(copia, mensajes)
+        except Exception as exc:
+            caja["error"] = exc
+
+    hilo = threading.Thread(target=trabajo, daemon=True)
+    hilo.start()
+    hilo.join(max(0.05, segundos))
+    if hilo.is_alive():
+        raise TimeoutError("tiempo de intento")
+    if "error" in caja:
+        raise caja["error"]
+    return caja.get("texto")
+
+
 def _anotar_llamada(llamadas, candado):
     if candado is None:
         llamadas[0] += 1
@@ -1100,19 +1127,18 @@ def _pedir_con_respaldo(proveedor, mensajes, transporte, espera, llamadas, ids_v
             copia = dict(proveedor)
             copia["modelo"] = modelo
             if reloj is not None:
-                tope = reloj.timeout_llamada()
-                if indice > 0:
-                    tope = min(tope, config.TIEMPO_MIN_RESPALDO)
-                copia["timeout"] = tope
+                copia["timeout"] = reloj.timeout_llamada()
             try:
-                texto = transporte(copia, mensajes)
+                texto = _ejecutar_con_reloj(transporte, copia, mensajes, copia.get("timeout") or config.TIMEOUT_INTENTO_IA)
             except urllib.error.HTTPError as e:
                 cuerpo = _texto_error_http(e)
                 anotar(modelo, f"HTTP {e.code}", cuerpo)
                 if e.code in (401, 403):
                     return _fallo(ultimo, intentados, errores)
-                # El modelo de reserva no se reintenta: ya es el plan B.
                 if proveedor.get("clave") == "gemini" and e.code == 503:
+                    if intento == 1 and indice == 0 and _cabe_reintento_gemini(reloj):
+                        time.sleep(config.ESPERA_REINTENTO_GEMINI)
+                        continue
                     break
                 if _es_sobrecarga(e.code) and intento == 1 and indice == 0:
                     if reloj is not None and reloj.queda() < config.TIEMPO_MIN_RESPALDO:
@@ -1122,7 +1148,10 @@ def _pedir_con_respaldo(proveedor, mensajes, transporte, espera, llamadas, ids_v
                     time.sleep(pausa)
                     continue
                 break
-            except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            except TimeoutError:
+                anotar(modelo, "tiempo de intento")
+                break
+            except (urllib.error.URLError, OSError, ValueError):
                 anotar(modelo, "error de red")
                 if intento == 1 and indice == 0:
                     if reloj is not None and reloj.queda() < config.TIEMPO_MIN_RESPALDO:
@@ -1280,6 +1309,28 @@ def _combinada_contada(participante, catalogo):
             n_b += 1
         utiles.append(ident)
     return utiles
+
+
+def _quienes_respondieron(ronda1, ronda2):
+    previas = {p["clave"]: p for p in ronda1}
+    nombres = []
+    for p in ronda2:
+        if p.get("valido"):
+            nombres.append(p["nombre"])
+            continue
+        if p.get("error") == "tiempo agotado":
+            previa = previas.get(p["clave"])
+            if previa and previa.get("valido"):
+                nombres.append(p["nombre"])
+    return nombres
+
+
+def _aviso_incompleto(ronda1, ronda2):
+    nombres = _quienes_respondieron(ronda1, ronda2)
+    if len(nombres) >= 2:
+        return ""
+    quien = nombres[0] if nombres else "nadie"
+    return f"DEBATE INCOMPLETO: solo respondió {quien}"
 
 
 def _listas_para_consenso(ronda1, ronda2, catalogo):
@@ -1464,6 +1515,8 @@ def mostrar_debate(debate):
         print("Debate simulado (DEBATE_SIMULADO=1): respuestas de prueba, sin red.")
     if debate.get("tiempo_agotado"):
         print("tiempo agotado")
+    if debate.get("aviso"):
+        print(debate["aviso"])
     if not debate.get("activo"):
         print(debate.get("motivo") or "Debate omitido.")
         _imprimir_participantes(debate)

@@ -54,9 +54,9 @@ Con `USAR_DEBATE_IA = True` en `config.py`, después de los especialistas y del 
 
 | Modelo | Variable de entorno | Rol | Modelos, en orden |
 | --- | --- | --- | --- |
-| Gemini | `GEMINI_API_KEY` | Especialista de Fútbol | `gemini-flash-lite-latest`, `gemini-2.5-flash-lite`, `gemini-flash-latest` |
+| Gemini | `GEMINI_API_KEY` | Especialista de Fútbol | `gemini-3.5-flash-lite`, `gemini-flash-lite-latest`, `gemini-flash-latest` |
 | Groq | `GROQ_API_KEY` | Especialista de Básquet | `openai/gpt-oss-120b`, `openai/gpt-oss-20b` |
-| OpenRouter | `OPENROUTER_API_KEY` | El Escéptico | `nvidia/nemotron-3-ultra-550b-a55b:free`, `google/gemma-4-31b-it:free` |
+| OpenRouter | `OPENROUTER_API_KEY` | El Escéptico | `google/gemma-4-31b-it:free`, `nvidia/nemotron-3-ultra-550b-a55b:free` |
 
 El de fútbol y el de básquet miran toda la combinada, no solo su deporte. El escéptico busca picks débiles, riesgos y cuotas que no cuadran con los datos. Solo advierte: no veta.
 
@@ -78,7 +78,7 @@ El prompt es corto: una línea por selección (id, deporte, partido, pick, cuota
 
 Gemini no usa la ruta compatible con OpenAI. Llama a `POST /v1beta/models/{modelo}:generateContent` con la cabecera `X-goog-api-key`. Las claves que empiezan por `AQ.` funcionan ahí. Pide JSON (`responseMimeType`) y lee `candidates[0].content.parts[].text`.
 
-Cada ronda llama a los tres proveedores a la vez y no espera a un hilo que se pasa de su plazo: ESPN 15 s (`TIEMPO_MAX_ESPN`), ronda 1 y ronda 2 65 s cada una. El programa entero tiene `TIEMPO_MAX_TOTAL` (170 s). Un 503 de Gemini pasa al modelo siguiente sin reintentar el mismo. Cada modelo solo vota picks que apoya (como máximo 12 de fútbol y 7 de básquet) y no cuenta un pick que él mismo marca como valor negativo. El cuerpo de un error HTTP queda en el informe, recortado y sin la clave.
+Cada ronda llama a los tres proveedores a la vez y no espera a un hilo que se pasa de su plazo: ESPN 15 s (`TIEMPO_MAX_ESPN`), ronda 1 y ronda 2 65 s cada una. El programa entero tiene `TIEMPO_MAX_TOTAL` (170 s). Un 503 del primer modelo de Gemini se reintenta una vez, 2 s, y si sigue pasa al siguiente. Cada intento corta a los 30 s para que quepa un respaldo en la ronda. Si responden menos de dos modelos, se avisa `DEBATE INCOMPLETO`. Cada modelo solo vota picks que apoya (como máximo 12 de fútbol y 7 de básquet) y no cuenta un pick que él mismo marca como valor negativo. El cuerpo de un error HTTP queda en el informe, recortado y sin la clave.
 
 Tiempos en `config.py`: `TIMEOUT_LLAMADA_IA`, `TIEMPO_MAX_DEBATE` y `ESPERA_REINTENTO_DEBATE`. Un 429 o un 5xx (un 503 de demanda alta) se reintenta una vez y, si sigue, pasa al siguiente modelo. Un 400, 404, 413 u otro 4xx pasa al siguiente sin reintentar ese modelo. Un 401 o un 403 salta el proveedor. Si la respuesta no trae el JSON de la combinada, también se prueba el siguiente. La salida va topeada a `MAX_TOKENS_DEBATE` (1500); OpenRouter usa `MAX_TOKENS_OPENROUTER` (4000), pide `response_format` JSON y baja el razonamiento (`effort: low`, `exclude: true`). El informe dice qué modelo respondió.
 
@@ -123,7 +123,7 @@ La clave no se escribe en el código, ni en `config.py`, ni en el informe. Solo 
 1. Entra en [openrouter.ai/keys](https://openrouter.ai/keys) y crea una cuenta.
 2. Crea una clave de API.
 3. Cópiala en `OPENROUTER_API_KEY`.
-4. El primero de la lista es `nvidia/nemotron-3-ultra-550b-a55b:free` (consultado el 2026-12-10 en la [colección gratuita](https://openrouter.ai/collections/free-models)). Si un id deja de existir, cámbialo en `MODELOS_OPENROUTER` por otra variante que termine en `:free`.
+4. El primero de la lista es `google/gemma-4-31b-it:free`, más rápido que Nemotron, que queda el último (consultado el 2026-12-10 en la [colección gratuita](https://openrouter.ai/collections/free-models)). Si un id deja de existir, cámbialo en `MODELOS_OPENROUTER` por otra variante que termine en `:free`.
 
 ## Poner las claves en Windows
 

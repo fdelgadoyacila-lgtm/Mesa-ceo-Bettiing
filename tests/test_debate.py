@@ -129,8 +129,12 @@ class TestConfig(Base):
         self.assertEqual(self._cfg["CUOTA_NORMAL_MIN"], 10)
         self.assertEqual(self._cfg["CUOTA_NORMAL_MAX"], 12)
         self.assertEqual(config.MODELOS_GEMINI, [
-            "gemini-flash-lite-latest", "gemini-2.5-flash-lite", "gemini-flash-latest",
+            "gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-flash-latest",
         ])
+        self.assertEqual(config.MODELOS_OPENROUTER[0], "google/gemma-4-31b-it:free")
+        self.assertTrue(config.MODELOS_OPENROUTER[-1].startswith("nvidia/nemotron"))
+        self.assertEqual(config.TIMEOUT_INTENTO_IA, 30)
+        self.assertEqual(config.ESPERA_REINTENTO_GEMINI, 2)
         self.assertEqual(config.TIEMPO_MAX_TOTAL, 170)
         self.assertEqual(config.MODELOS_GROQ[0], "openai/gpt-oss-120b")
         self.assertTrue(config.MODELOS_GROQ)
@@ -143,7 +147,7 @@ class TestConfig(Base):
         self.assertEqual(config.CLAVE_ENV_OPENROUTER, "OPENROUTER_API_KEY")
         self.assertEqual(config.MAX_TOKENS_DEBATE, 1500)
         self.assertEqual(config.MAX_TOKENS_OPENROUTER, 4000)
-        self.assertEqual(config.TIMEOUT_LLAMADA_IA, 40)
+        self.assertEqual(config.TIMEOUT_LLAMADA_IA, 30)
         self.assertEqual(config.TIEMPO_MAX_DEBATE, 120)
         self.assertLess(config.TIEMPO_MAX_ESPN, 20)
         self.assertNotIn("openai", config.URL_GEMINI)
@@ -465,12 +469,12 @@ class TestDebateFlujo(Base):
         self.assertTrue(gemini["valido"])
         self.assertEqual(gemini["modelo"], config.MODELOS_GEMINI[1])
         self.assertEqual(gemini["modelos_intentados"], [
-            config.MODELOS_GEMINI[0], config.MODELOS_GEMINI[1],
+            config.MODELOS_GEMINI[0], config.MODELOS_GEMINI[0], config.MODELOS_GEMINI[1],
         ])
         self.assertNotIn(config.MODELOS_GEMINI[2], gemini["modelos_intentados"])
         self.assertEqual(
-            [modelo for clave, modelo in vistos if clave == "gemini"][:2],
-            [config.MODELOS_GEMINI[0], config.MODELOS_GEMINI[1]],
+            [modelo for clave, modelo in vistos if clave == "gemini"][:3],
+            [config.MODELOS_GEMINI[0], config.MODELOS_GEMINI[0], config.MODELOS_GEMINI[1]],
         )
         groq = resultado["rondas"][0]["participantes"][1]
         self.assertEqual(groq["modelo"], config.MODELOS_GROQ[0])
@@ -545,7 +549,8 @@ class TestDebateFlujo(Base):
                 self.assertEqual(gemini["modelos_intentados"], [
                     config.MODELOS_GEMINI[0], config.MODELOS_GEMINI[1],
                 ])
-                self.assertEqual(vistos[:2], [config.MODELOS_GEMINI[0], config.MODELOS_GEMINI[1]])
+                gemini_vistos = [m for m in vistos if m in config.MODELOS_GEMINI]
+                self.assertEqual(gemini_vistos[:2], [config.MODELOS_GEMINI[0], config.MODELOS_GEMINI[1]])
 
     def test_json_invalido_prueba_el_siguiente_modelo(self):
         os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI
@@ -690,6 +695,27 @@ class TestDebateFlujo(Base):
         )
         self.assertIn("s1", resultado["consenso"]["ids"])
         self.assertNotIn("s2", resultado["consenso"]["ids"])
+
+    def test_aviso_si_solo_responde_uno(self):
+        os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI
+        os.environ["GROQ_API_KEY"] = SECRETO_GROQ
+
+        def transporte(proveedor, mensajes):
+            if proveedor["clave"] == "groq":
+                raise urllib.error.HTTPError(
+                    "https://example.test", 401, "Unauthorized", {}, io.BytesIO(b""),
+                )
+            return json.dumps({
+                "combinada": ["s1"],
+                "razones": {"s1": "dato de la mesa"},
+                "nota_minimos": "",
+                "argumentos": [],
+            })
+
+        resultado = ejecutar_debate(
+            combinada_ejemplo(), contexto_de(combinada_ejemplo()), transporte=transporte,
+        )
+        self.assertEqual(resultado["aviso"], "DEBATE INCOMPLETO: solo respondió Gemini")
 
     def test_hilo_lento_no_bloquea_el_debate(self):
         os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI
