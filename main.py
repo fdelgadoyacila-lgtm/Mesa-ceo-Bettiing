@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -172,6 +173,14 @@ def anotar_historial(informe, ruta):
 
 
 def iniciar_mesa():
+    inicio = time.monotonic()
+    try:
+        return _correr_mesa()
+    finally:
+        print(f"\nTiempo total: {time.monotonic() - inicio:.1f} s")
+
+
+def _correr_mesa():
     print("=" * 45)
     print(NOMBRE_MESA)
     print("=" * 45)

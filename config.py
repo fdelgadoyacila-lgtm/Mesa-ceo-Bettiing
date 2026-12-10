@@ -66,9 +66,15 @@ CUOTA_NORMAL_MAX = 12
 # Con 12 se prueban 4096 combinaciones, más un añadido del resto.
 BUSQUEDA_NORMAL_CANDIDATOS = 12
 
-# Segundos de espera de cada llamada y pausa antes del reintento de un 429 o 5xx.
-TIMEOUT_DEBATE = 60
+# Segundos de cada llamada a un modelo, y tope de todo el debate.
+# Con ESPN por debajo de 20 s, el recorrido cabe en 3 minutos.
+TIMEOUT_LLAMADA_IA = 40
+TIEMPO_MAX_DEBATE = 150
+TIMEOUT_DEBATE = TIMEOUT_LLAMADA_IA
 ESPERA_REINTENTO_DEBATE = 3
+# La carga de ESPN (en paralelo) no pasa de este tope.
+TIEMPO_MAX_ESPN = 18
+TIMEOUT_ESPN = 5
 # Tope de salida. Groq cuenta este tope en la cuota; 1500 cabe en el tramo gratuito.
 MAX_TOKENS_DEBATE = 1500
 # OpenRouter puede gastar la salida en razonar antes del JSON.

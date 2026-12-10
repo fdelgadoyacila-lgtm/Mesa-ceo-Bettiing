@@ -6,6 +6,7 @@ Las claves salen de variables de entorno y no se escriben en el informe.
 
 import json
 import os
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -22,6 +23,23 @@ _TOPE_CANDIDATOS = 16
 
 def clasificar_deporte(nombre):
     return deporte_canonico(nombre) or "otro"
+
+
+class Reloj:
+    """Presupuesto del debate. No arranca trabajo nuevo si ya se agotó."""
+
+    def __init__(self, segundos):
+        self.inicio = time.monotonic()
+        self.limite = segundos
+
+    def queda(self):
+        return self.limite - (time.monotonic() - self.inicio)
+
+    def agotado(self):
+        return self.queda() <= 0
+
+    def timeout_llamada(self):
+        return max(0.1, min(config.TIMEOUT_LLAMADA_IA, self.queda()))
 
 
 def _modo_simulado():
@@ -546,7 +564,8 @@ def transporte_http(proveedor, mensajes):
     url, cabeceras, cuerpo = construir_peticion(proveedor, mensajes)
     data = json.dumps(cuerpo).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=cabeceras, method="POST")
-    with urllib.request.urlopen(req, timeout=config.TIMEOUT_DEBATE) as resp:
+    timeout = proveedor.get("timeout") or config.TIMEOUT_LLAMADA_IA
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
     if proveedor.get("nativo") or proveedor.get("clave") == "gemini":
         return texto_de_gemini(payload)
@@ -873,20 +892,26 @@ def ejecutar_debate(combinada, contexto, transporte=None):
     ids_validos = {s["id"] for s in catalogo}
     espera = config.ESPERA_REINTENTO_DEBATE
     llamadas = [0]
+    candado = threading.Lock()
+    reloj = Reloj(config.TIEMPO_MAX_DEBATE)
+    tiempo_agotado = False
 
     def pedir(proveedor, mensajes):
         return _pedir_con_respaldo(
-            proveedor, mensajes, transporte, espera, llamadas, ids_validos,
+            proveedor, mensajes, transporte, espera, llamadas, ids_validos, reloj, candado,
         )
 
-    ronda1 = _ronda(1, disponibles, catalogo, contexto, {}, ids_validos, pedir)
+    ronda1, corto = _ronda(1, disponibles, catalogo, contexto, {}, ids_validos, pedir, reloj)
+    tiempo_agotado = tiempo_agotado or corto
     propias = {p["clave"]: _resumen_para_otros(p) for p in ronda1}
-    ronda2 = _ronda(2, disponibles, catalogo, contexto, propias, ids_validos, pedir)
+    ronda2, corto = _ronda(2, disponibles, catalogo, contexto, propias, ids_validos, pedir, reloj)
+    tiempo_agotado = tiempo_agotado or corto
 
     resultado = {
         "activo": True,
         "debate_simulado": simulado,
-        "motivo": "",
+        "motivo": "tiempo agotado" if tiempo_agotado else "",
+        "tiempo_agotado": tiempo_agotado,
         "min_futbol": config.MIN_FUTBOL,
         "min_basquet": config.MIN_BASQUET,
         "disponibles": [_ficha(p) for p in disponibles],
@@ -901,10 +926,11 @@ def ejecutar_debate(combinada, contexto, transporte=None):
         "combinada_normal": None,
     }
 
-    listas = [p["combinada"] for p in ronda2 if p.get("valido")]
+    listas = _listas_para_consenso(ronda1, ronda2)
     consenso = armar_consenso(catalogo, listas)
     if consenso is None:
-        resultado["motivo"] = "Ningún modelo entregó una combinada válida en la ronda 2."
+        if not tiempo_agotado:
+            resultado["motivo"] = "Ningún modelo entregó una combinada válida en la ronda 2."
         return _tapar_secretos(resultado)
 
     resultado["consenso"] = consenso
@@ -966,25 +992,46 @@ def _es_sobrecarga(codigo):
     return codigo == 429 or codigo >= 500
 
 
-def _pedir_con_respaldo(proveedor, mensajes, transporte, espera, llamadas, ids_validos=None):
+def _anotar_llamada(llamadas, candado):
+    if candado is None:
+        llamadas[0] += 1
+        return
+    with candado:
+        llamadas[0] += 1
+
+
+def _pedir_con_respaldo(proveedor, mensajes, transporte, espera, llamadas, ids_validos=None,
+                        reloj=None, candado=None):
     """Cada modelo se prueba en orden.
 
     401 y 403 saltan el proveedor. 429 y 5xx se reintentan una vez y siguen.
     El resto de los 4xx (400, 404, 413, …) pasa al siguiente sin reintentar.
     Si el texto no trae el JSON de la combinada, también sigue el siguiente.
+    Antes de un modelo de reserva, si el presupuesto se acabó, se para.
     """
     modelos = _lista_modelos(proveedor.get("modelos") or proveedor.get("modelo"))
     intentados = []
     ultimo = "sin modelos configurados" if not modelos else "sin respuesta"
 
-    for modelo in modelos:
+    for indice, modelo in enumerate(modelos):
+        if reloj is not None and reloj.agotado():
+            ultimo = "tiempo agotado"
+            break
+        if reloj is not None and indice > 0 and reloj.agotado():
+            ultimo = "tiempo agotado"
+            break
         intento = 0
         while intento < 2:
+            if reloj is not None and reloj.agotado():
+                ultimo = "tiempo agotado"
+                break
             intento += 1
-            llamadas[0] += 1
+            _anotar_llamada(llamadas, candado)
             intentados.append(modelo)
             copia = dict(proveedor)
             copia["modelo"] = modelo
+            if reloj is not None:
+                copia["timeout"] = reloj.timeout_llamada()
             try:
                 texto = transporte(copia, mensajes)
             except urllib.error.HTTPError as e:
@@ -996,13 +1043,22 @@ def _pedir_con_respaldo(proveedor, mensajes, transporte, espera, llamadas, ids_v
                 if e.code in (401, 403):
                     return _fallo(ultimo, intentados)
                 if _es_sobrecarga(e.code) and intento == 1:
-                    time.sleep(espera)
+                    if reloj is not None and reloj.agotado():
+                        ultimo = "tiempo agotado"
+                        break
+                    pausa = espera
+                    if reloj is not None:
+                        pausa = min(espera, max(0.0, reloj.queda()))
+                    time.sleep(pausa)
                     continue
                 break
             except (urllib.error.URLError, TimeoutError, OSError, ValueError):
                 ultimo = "error de red"
                 if intento == 1:
-                    time.sleep(espera)
+                    if reloj is not None and reloj.agotado():
+                        ultimo = "tiempo agotado"
+                        break
+                    time.sleep(espera if reloj is None else min(espera, max(0.0, reloj.queda())))
                     continue
                 break
 
@@ -1018,6 +1074,8 @@ def _pedir_con_respaldo(proveedor, mensajes, transporte, espera, llamadas, ids_v
                 "modelo": modelo,
                 "intentados": intentados,
             }
+        if ultimo == "tiempo agotado":
+            break
 
     return _fallo(ultimo, intentados)
 
@@ -1026,43 +1084,79 @@ def _fallo(error, intentados):
     return {"ok": False, "error": error, "modelo": None, "intentados": intentados}
 
 
-def _ronda(numero, disponibles, catalogo, contexto, propias, ids_validos, pedir):
-    participantes = []
-    for proveedor in disponibles:
+def _ficha_vacia(proveedor, error=None):
+    ficha = _ficha(proveedor)
+    ficha["valido"] = False
+    ficha["error"] = error
+    ficha["combinada"] = None
+    ficha["razones"] = {}
+    ficha["argumentos"] = []
+    ficha["nota_minimos"] = ""
+    ficha["ids_ignorados"] = []
+    ficha["texto"] = ""
+    ficha["modelos_intentados"] = []
+    ficha["modelo"] = None
+    return ficha
+
+
+def _cerrar_respuesta(proveedor, respuesta, ids_validos):
+    ficha = _ficha_vacia(proveedor, None if respuesta.get("ok") else respuesta.get("error"))
+    ficha["modelos_intentados"] = list(respuesta.get("intentados") or [])
+    ficha["modelo"] = respuesta.get("modelo") if respuesta.get("ok") else None
+    if not respuesta.get("ok"):
+        return ficha
+    texto = respuesta["texto"]
+    ficha["texto"] = texto if len(texto) <= _TOPE_TEXTO else texto[:_TOPE_TEXTO] + "..."
+    interpretada = interpretar_respuesta(texto, ids_validos)
+    if interpretada is None:
+        ficha["error"] = "JSON inválido"
+        return ficha
+    ficha.update(interpretada)
+    ficha["valido"] = True
+    ficha["modelo"] = respuesta.get("modelo")
+    return ficha
+
+
+def _ronda(numero, disponibles, catalogo, contexto, propias, ids_validos, pedir, reloj):
+    """Los proveedores de la ronda hablan a la vez."""
+    if reloj is not None and reloj.agotado():
+        return [_ficha_vacia(p, "tiempo agotado") for p in disponibles], True
+
+    participantes = [None] * len(disponibles)
+
+    def trabajo(indice, proveedor):
         propia = propias.get(proveedor["clave"]) if numero == 2 else None
         ajenas = []
         if numero == 2:
             ajenas = [propias[p["clave"]] for p in disponibles if p["clave"] != proveedor["clave"]]
         mensajes = _mensajes(proveedor, numero, catalogo, contexto, propia, ajenas)
         respuesta = pedir(proveedor, mensajes)
-        ficha = _ficha(proveedor)
-        ficha["valido"] = False
-        ficha["error"] = None
-        ficha["combinada"] = None
-        ficha["razones"] = {}
-        ficha["argumentos"] = []
-        ficha["nota_minimos"] = ""
-        ficha["ids_ignorados"] = []
-        ficha["texto"] = ""
-        ficha["modelos_intentados"] = list(respuesta.get("intentados") or [])
-        # Solo se atribuye un modelo si esa llamada devolvió texto.
-        ficha["modelo"] = respuesta.get("modelo") if respuesta.get("ok") else None
-        if not respuesta["ok"]:
-            ficha["error"] = respuesta["error"]
-            participantes.append(ficha)
+        participantes[indice] = _cerrar_respuesta(proveedor, respuesta, ids_validos)
+
+    hilos = []
+    for indice, proveedor in enumerate(disponibles):
+        hilo = threading.Thread(target=trabajo, args=(indice, proveedor), name=f"debate-{proveedor['clave']}")
+        hilo.start()
+        hilos.append(hilo)
+    for hilo in hilos:
+        hilo.join()
+    agotado = any((p or {}).get("error") == "tiempo agotado" for p in participantes)
+    return participantes, agotado
+
+
+def _listas_para_consenso(ronda1, ronda2):
+    """La ronda 2 manda. Si el tiempo la cortó, vale la respuesta de la ronda 1."""
+    previas = {p["clave"]: p for p in ronda1}
+    listas = []
+    for p in ronda2:
+        if p.get("valido"):
+            listas.append(p["combinada"])
             continue
-        texto = respuesta["texto"]
-        ficha["texto"] = texto if len(texto) <= _TOPE_TEXTO else texto[:_TOPE_TEXTO] + "..."
-        interpretada = interpretar_respuesta(texto, ids_validos)
-        if interpretada is None:
-            ficha["error"] = "JSON inválido"
-            participantes.append(ficha)
-            continue
-        ficha.update(interpretada)
-        ficha["valido"] = True
-        ficha["modelo"] = respuesta.get("modelo")
-        participantes.append(ficha)
-    return participantes
+        if p.get("error") == "tiempo agotado":
+            previa = previas.get(p["clave"])
+            if previa and previa.get("valido"):
+                listas.append(previa["combinada"])
+    return listas
 
 
 def _resumen_para_otros(participante):
@@ -1097,23 +1191,27 @@ def _inactivo(motivo, omitidos, disponibles=None):
         "combinada_grande": None,
         "combinada_normal": None,
         "llamadas": 0,
+        "tiempo_agotado": False,
     }
 
 
 def hacer_transporte_simulado(catalogo):
     """Respuestas fijas para probar el flujo sin red ni claves."""
     ronda1 = {}
+    candado = threading.Lock()
 
     def transporte(proveedor, mensajes):
         texto = mensajes[-1]["content"] if mensajes else ""
         ronda = 2 if "RONDA 2" in texto else 1
-        ids = _proponer_simulado(proveedor["clave"], catalogo, ronda, ronda1)
-        if ronda == 1:
-            ronda1[proveedor["clave"]] = ids
-        return json.dumps(
-            _empaquetar_simulado(proveedor["clave"], ids, catalogo, ronda, ronda1),
-            ensure_ascii=False,
-        )
+        with candado:
+            ids = _proponer_simulado(proveedor["clave"], catalogo, ronda, ronda1)
+            if ronda == 1:
+                ronda1[proveedor["clave"]] = ids
+            texto_json = json.dumps(
+                _empaquetar_simulado(proveedor["clave"], ids, catalogo, ronda, dict(ronda1)),
+                ensure_ascii=False,
+            )
+        return texto_json
 
     return transporte
 
@@ -1226,6 +1324,8 @@ def mostrar_debate(debate):
     print("\n========== DEBATE DE LA MESA ==========")
     if debate.get("debate_simulado"):
         print("Debate simulado (DEBATE_SIMULADO=1): respuestas de prueba, sin red.")
+    if debate.get("tiempo_agotado"):
+        print("tiempo agotado")
     if not debate.get("activo"):
         print(debate.get("motivo") or "Debate omitido.")
         _imprimir_participantes(debate)

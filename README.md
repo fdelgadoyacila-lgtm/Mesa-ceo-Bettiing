@@ -78,7 +78,9 @@ El prompt es corto: una línea por selección (id, deporte, partido, pick, cuota
 
 Gemini no usa la ruta compatible con OpenAI. Llama a `POST /v1beta/models/{modelo}:generateContent` con la cabecera `X-goog-api-key`. Las claves que empiezan por `AQ.` funcionan ahí. Pide JSON (`responseMimeType`) y lee `candidates[0].content.parts[].text`.
 
-Tiempos en `config.py`: `TIMEOUT_DEBATE` y `ESPERA_REINTENTO_DEBATE`. Un 429 o un 5xx (un 503 de demanda alta) se reintenta una vez y, si sigue, pasa al siguiente modelo. Un 400, 404, 413 u otro 4xx pasa al siguiente sin reintentar ese modelo. Un 401 o un 403 salta el proveedor. Si la respuesta no trae el JSON de la combinada, también se prueba el siguiente. La salida va topeada a `MAX_TOKENS_DEBATE` (1500); OpenRouter usa `MAX_TOKENS_OPENROUTER` (4000), pide `response_format` JSON y baja el razonamiento (`effort: low`, `exclude: true`). El informe dice qué modelo respondió.
+Cada ronda llama a los tres proveedores a la vez. Una llamada no pasa de `TIMEOUT_LLAMADA_IA` (40 s). Todo el debate tiene `TIEMPO_MAX_DEBATE` (150 s): si se acaba antes de una ronda o de un modelo de reserva, el Jefe cierra con lo que haya y el informe dice `tiempo agotado`. ESPN también va en paralelo y no pasa de `TIEMPO_MAX_ESPN` (18 s). Al final se imprime el tiempo total.
+
+Tiempos en `config.py`: `TIMEOUT_LLAMADA_IA`, `TIEMPO_MAX_DEBATE` y `ESPERA_REINTENTO_DEBATE`. Un 429 o un 5xx (un 503 de demanda alta) se reintenta una vez y, si sigue, pasa al siguiente modelo. Un 400, 404, 413 u otro 4xx pasa al siguiente sin reintentar ese modelo. Un 401 o un 403 salta el proveedor. Si la respuesta no trae el JSON de la combinada, también se prueba el siguiente. La salida va topeada a `MAX_TOKENS_DEBATE` (1500); OpenRouter usa `MAX_TOKENS_OPENROUTER` (4000), pide `response_format` JSON y baja el razonamiento (`effort: low`, `exclude: true`). El informe dice qué modelo respondió.
 
 ### Probar el debate sin claves
 

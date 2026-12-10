@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -104,7 +105,7 @@ class Base(unittest.TestCase):
         nombres = (
             "MIN_FUTBOL", "MIN_BASQUET", "ESPERA_REINTENTO_DEBATE",
             "CUOTA_NORMAL_MIN", "CUOTA_NORMAL_MAX", "USAR_DEBATE_IA",
-            "BUSQUEDA_NORMAL_CANDIDATOS",
+            "BUSQUEDA_NORMAL_CANDIDATOS", "TIEMPO_MAX_DEBATE",
         )
         self._cfg = {nombre: getattr(config, nombre) for nombre in nombres}
         config.ESPERA_REINTENTO_DEBATE = 0
@@ -140,6 +141,9 @@ class TestConfig(Base):
         self.assertEqual(config.CLAVE_ENV_OPENROUTER, "OPENROUTER_API_KEY")
         self.assertEqual(config.MAX_TOKENS_DEBATE, 1500)
         self.assertEqual(config.MAX_TOKENS_OPENROUTER, 4000)
+        self.assertEqual(config.TIMEOUT_LLAMADA_IA, 40)
+        self.assertEqual(config.TIEMPO_MAX_DEBATE, 150)
+        self.assertLess(config.TIEMPO_MAX_ESPN, 20)
         self.assertNotIn("openai", config.URL_GEMINI)
 
     def test_clasificar_deporte(self):
@@ -616,6 +620,55 @@ class TestDebateFlujo(Base):
             "candidates": [{"content": {"parts": [{"text": "{\"combinada\":[\"s1\"]}"}, {"thought": True}]}}],
         })
         self.assertIn("combinada", texto)
+
+    def test_tiempo_agotado_no_empieza(self):
+        os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI
+        os.environ["GROQ_API_KEY"] = SECRETO_GROQ
+        config.TIEMPO_MAX_DEBATE = 0
+
+        def transporte(proveedor, mensajes):
+            raise AssertionError("no debía llamar con el tiempo agotado")
+
+        resultado = ejecutar_debate(
+            combinada_ejemplo(), contexto_de(combinada_ejemplo()), transporte=transporte,
+        )
+        self.assertTrue(resultado["tiempo_agotado"])
+        self.assertIn("tiempo agotado", resultado["motivo"])
+        self.assertEqual(resultado["llamadas"], 0)
+        self.assertIsNone(resultado["consenso"])
+        self.assertTrue(all(
+            p.get("error") == "tiempo agotado"
+            for ronda in resultado["rondas"] for p in ronda["participantes"]
+        ))
+
+    def test_tiempo_agotado_cierra_con_la_ronda_1(self):
+        os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI
+        os.environ["GROQ_API_KEY"] = SECRETO_GROQ
+        config.TIEMPO_MAX_DEBATE = 0.05
+
+        def transporte(proveedor, mensajes):
+            time.sleep(0.12)
+            if proveedor["modelo"] != config.MODELOS_GEMINI[0] and proveedor["clave"] == "gemini":
+                raise AssertionError("no debía probar un modelo de reserva")
+            return json.dumps({
+                "combinada": ["s1"],
+                "razones": {"s1": "dato de la mesa"},
+                "nota_minimos": "",
+                "argumentos": [],
+            })
+
+        resultado = ejecutar_debate(
+            combinada_ejemplo(), contexto_de(combinada_ejemplo()), transporte=transporte,
+        )
+        self.assertTrue(resultado["tiempo_agotado"])
+        self.assertIn("tiempo agotado", resultado["motivo"])
+        self.assertEqual(resultado["llamadas"], 2)
+        self.assertTrue(all(p.get("valido") for p in resultado["rondas"][0]["participantes"]))
+        self.assertTrue(all(
+            p.get("error") == "tiempo agotado" for p in resultado["rondas"][1]["participantes"]
+        ))
+        self.assertEqual(resultado["consenso"]["ids"], ["s1"])
+        self.assertEqual(resultado["combinada_grande"]["ids"], ["s1"])
 
     def test_ruta_de_la_combinada(self):
         os.environ["COMBINADA_ENTRADA"] = "entrada/otra.json"

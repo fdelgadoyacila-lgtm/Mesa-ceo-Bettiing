@@ -6,19 +6,23 @@ o la red falla, devuelve None y la mesa sigue con SIN DATOS SUFICIENTES.
 
 import json
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
-from config import MIN_PARTIDOS_MUESTRA, ULTIMOS_PARTIDOS
+from config import MIN_PARTIDOS_MUESTRA, TIMEOUT_ESPN, TIEMPO_MAX_ESPN, ULTIMOS_PARTIDOS
 from utilidades import deporte_canonico, normalizar
 
 # La mesa usa los tramos de ULTIMOS_PARTIDOS; el mayor es 15.
 TOPE_RESULTADOS = max(ULTIMOS_PARTIDOS) if ULTIMOS_PARTIDOS else 15
-PAUSA_SEGUNDOS = 0.35
-TIMEOUT_SEGUNDOS = 20
+# La pausa entre llamadas se quitó: las ligas y las selecciones van en paralelo
+# y el tope de toda la carga es TIEMPO_MAX_ESPN (menos de 20 s).
+PAUSA_SEGUNDOS = 0
+TIMEOUT_SEGUNDOS = TIMEOUT_ESPN
 _AGENTE = "Mozilla/5.0 (compatible; MesaCEOBetting/1.0; simulacion)"
 _BASE = "https://site.api.espn.com/apis/site/v2/sports"
 
@@ -39,33 +43,83 @@ _PALABRAS_CLUB = {
 }
 
 _cache_equipos = {}
-_ultima_llamada = 0.0
+_cache_lock = threading.Lock()
+_limite_monotonic = None
 
 
 def completar_desde_espn(selecciones, datos):
-    """Rellena `datos` solo en las selecciones que todavía no tienen ficha."""
+    """Rellena `datos` solo en las selecciones que todavía no tienen ficha.
+
+    Las selecciones se consultan a la vez. Si el plazo se acaba, el resto
+    sigue sin ficha.
+    """
     if not isinstance(selecciones, list) or not isinstance(datos, dict):
         return
 
-    for i, sel in enumerate(selecciones):
-        if i in datos or not isinstance(sel, dict):
+    pendientes = [
+        (i, sel) for i, sel in enumerate(selecciones)
+        if i not in datos and isinstance(sel, dict)
+    ]
+    if not pendientes:
+        return
+
+    global _limite_monotonic
+    anterior = _limite_monotonic
+    _limite_monotonic = time.monotonic() + TIEMPO_MAX_ESPN
+    try:
+        _prefetch_ligas(pendientes)
+        trabajadores = min(8, len(pendientes))
+        with ThreadPoolExecutor(max_workers=trabajadores) as pool:
+            futuros = {
+                pool.submit(_ficha_segura, sel): (i, sel) for i, sel in pendientes
+            }
+            for futuro, (i, sel) in futuros.items():
+                etiqueta = _etiqueta(sel)
+                try:
+                    ficha, motivo = futuro.result()
+                except Exception as exc:
+                    print(f"ESPN: {etiqueta}: error inesperado ({exc}).")
+                    continue
+                if ficha:
+                    datos[i] = ficha
+                    n_h2h = len(ficha.get("enfrentamientos") or [])
+                    if n_h2h == 1:
+                        texto_h2h = "1 enfrentamiento directo"
+                    else:
+                        texto_h2h = f"{n_h2h} enfrentamientos directos"
+                    print(f"ESPN: {etiqueta}: {len(ficha['aciertos'])} partidos, {texto_h2h}.")
+                elif motivo:
+                    print(f"ESPN: {etiqueta}: {motivo}")
+    finally:
+        _limite_monotonic = anterior
+
+
+def _ficha_segura(sel):
+    try:
+        return ficha_seleccion(sel)
+    except Exception as exc:
+        return None, f"error inesperado ({exc})"
+
+
+def _prefetch_ligas(pendientes):
+    urls = []
+    vistos = set()
+    for _, sel in pendientes:
+        deporte = deporte_canonico(sel.get("deporte"))
+        if deporte == "futbol":
+            pares = [(liga, f"{_BASE}/soccer/{liga}/teams?limit=500") for liga in LIGAS_FUTBOL]
+        elif deporte == "baloncesto":
+            pares = [(liga, f"{_BASE}/basketball/{liga}/teams?limit=500") for liga in LIGAS_BALONCESTO]
+        else:
             continue
-        etiqueta = _etiqueta(sel)
-        try:
-            ficha, motivo = ficha_seleccion(sel)
-        except Exception as exc:
-            print(f"ESPN: {etiqueta}: error inesperado ({exc}).")
-            continue
-        if ficha:
-            datos[i] = ficha
-            n_h2h = len(ficha.get("enfrentamientos") or [])
-            if n_h2h == 1:
-                texto_h2h = "1 enfrentamiento directo"
-            else:
-                texto_h2h = f"{n_h2h} enfrentamientos directos"
-            print(f"ESPN: {etiqueta}: {len(ficha['aciertos'])} partidos, {texto_h2h}.")
-        elif motivo:
-            print(f"ESPN: {etiqueta}: {motivo}")
+        for _, url in pares:
+            if url not in vistos:
+                vistos.add(url)
+                urls.append(url)
+    if not urls:
+        return
+    with ThreadPoolExecutor(max_workers=min(8, len(urls))) as pool:
+        list(pool.map(cargar_equipos, urls))
 
 
 def ficha_seleccion(sel):
@@ -223,7 +277,14 @@ def calendario_tenis(liga, player_id, nombre):
         ym = f"{anio:04d}{mes:02d}"
         anio, mes = _mes_anterior(anio, mes)
         meses.append(ym)
-        payload = obtener_json(f"{_BASE}/tennis/{liga}/scoreboard?dates={ym}")
+
+    def bajar(ym):
+        return obtener_json(f"{_BASE}/tennis/{liga}/scoreboard?dates={ym}")
+
+    with ThreadPoolExecutor(max_workers=min(6, len(meses))) as pool:
+        descargas = list(pool.map(bajar, meses))
+
+    for ym, payload in zip(meses, descargas):
         if payload is None:
             fallos += 1
             continue
@@ -466,9 +527,9 @@ def resolver_equipo(pares, nombre):
     candidatos = []
     listas_ok = 0
     listas_fallidas = 0
+    listas = _bajar_ligas(pares)
 
-    for orden, (liga, url) in enumerate(pares):
-        equipos = cargar_equipos(url)
+    for orden, ((liga, _), equipos) in enumerate(zip(pares, listas)):
         if equipos is None:
             listas_fallidas += 1
             continue
@@ -501,36 +562,46 @@ def resolver_equipo(pares, nombre):
     return mejores[0][2], mejores[0][3], "ok"
 
 
+def _bajar_ligas(pares):
+    if len(pares) <= 1:
+        return [cargar_equipos(url) for _, url in pares]
+    with ThreadPoolExecutor(max_workers=min(8, len(pares))) as pool:
+        return list(pool.map(lambda par: cargar_equipos(par[1]), pares))
+
+
 def cargar_equipos(url):
     """Lista de equipos de una liga, cacheada durante esta ejecución. None si la red falla."""
-    if url in _cache_equipos:
-        return _cache_equipos[url]
+    with _cache_lock:
+        if url in _cache_equipos:
+            return _cache_equipos[url]
     payload = obtener_json(url)
     if payload is None:
-        _cache_equipos[url] = None
-        return None
+        with _cache_lock:
+            _cache_equipos.setdefault(url, None)
+            return _cache_equipos[url]
     equipos = _extraer_equipos(payload)
-    _cache_equipos[url] = equipos
-    return equipos
+    with _cache_lock:
+        _cache_equipos.setdefault(url, equipos)
+        return _cache_equipos[url]
 
 
 def obtener_json(url):
-    """GET con pausa y tiempo límite. None ante cualquier fallo; no lanza."""
-    global _ultima_llamada
-    espera = PAUSA_SEGUNDOS - (time.monotonic() - _ultima_llamada)
-    if _ultima_llamada and espera > 0:
-        time.sleep(espera)
+    """GET con tiempo límite. None ante cualquier fallo; no lanza."""
+    timeout = TIMEOUT_SEGUNDOS
+    if _limite_monotonic is not None:
+        queda = _limite_monotonic - time.monotonic()
+        if queda <= 0.2:
+            return None
+        timeout = min(timeout, queda)
     try:
         req = urllib.request.Request(url, headers={"User-Agent": _AGENTE, "Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=TIMEOUT_SEGUNDOS) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             crudo = resp.read()
         return json.loads(crudo.decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, UnicodeError, OSError, ValueError):
         return None
     except Exception:
         return None
-    finally:
-        _ultima_llamada = time.monotonic()
 
 
 def filas_completadas(eventos, team_id, tipo):
