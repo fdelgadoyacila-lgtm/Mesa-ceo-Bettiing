@@ -1055,6 +1055,11 @@ def _es_sobrecarga(codigo):
     return codigo == 429 or codigo >= 500
 
 
+def _es_modelo_gratis(modelo):
+    texto = str(modelo or "")
+    return texto == "openrouter/free" or texto.endswith(":free")
+
+
 def _cabe_reintento_gemini(reloj):
     if reloj is None:
         return True
@@ -1135,6 +1140,8 @@ def _pedir_con_respaldo(proveedor, mensajes, transporte, espera, llamadas, ids_v
                 anotar(modelo, f"HTTP {e.code}", cuerpo)
                 if e.code in (401, 403):
                     return _fallo(ultimo, intentados, errores)
+                if e.code == 429 and _es_modelo_gratis(modelo):
+                    break
                 if proveedor.get("clave") == "gemini" and e.code == 503:
                     if intento == 1 and indice == 0 and _cabe_reintento_gemini(reloj):
                         time.sleep(config.ESPERA_REINTENTO_GEMINI)

@@ -131,14 +131,15 @@ class TestConfig(Base):
         self.assertEqual(config.MODELOS_GEMINI, [
             "gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-flash-latest",
         ])
-        self.assertEqual(config.MODELOS_OPENROUTER[0], "google/gemma-4-31b-it:free")
+        self.assertEqual(config.MODELOS_OPENROUTER[0], "openrouter/free")
         self.assertTrue(config.MODELOS_OPENROUTER[-1].startswith("nvidia/nemotron"))
+        self.assertGreaterEqual(len(config.MODELOS_OPENROUTER), 4)
         self.assertEqual(config.TIMEOUT_INTENTO_IA, 30)
         self.assertEqual(config.ESPERA_REINTENTO_GEMINI, 2)
         self.assertEqual(config.TIEMPO_MAX_TOTAL, 170)
         self.assertEqual(config.MODELOS_GROQ[0], "openai/gpt-oss-120b")
         self.assertTrue(config.MODELOS_GROQ)
-        self.assertTrue(all(m.endswith(":free") for m in config.MODELOS_OPENROUTER))
+        self.assertTrue(all(m == "openrouter/free" or m.endswith(":free") for m in config.MODELOS_OPENROUTER))
         self.assertEqual(config.ROLES_DEBATE["gemini"]["nombre"], "Especialista de Fútbol")
         self.assertEqual(config.ROLES_DEBATE["groq"]["nombre"], "Especialista de Básquet")
         self.assertEqual(config.ROLES_DEBATE["openrouter"]["nombre"], "El Escéptico")
@@ -695,6 +696,36 @@ class TestDebateFlujo(Base):
         )
         self.assertIn("s1", resultado["consenso"]["ids"])
         self.assertNotIn("s2", resultado["consenso"]["ids"])
+
+    def test_429_de_modelo_gratis_pasa_al_siguiente(self):
+        os.environ["GROQ_API_KEY"] = SECRETO_GROQ
+        os.environ["OPENROUTER_API_KEY"] = "or-test-SECRET-xyz"
+        primero = config.MODELOS_OPENROUTER[0]
+        siguiente = config.MODELOS_OPENROUTER[1]
+
+        def transporte(proveedor, mensajes):
+            if proveedor["clave"] == "openrouter" and proveedor["modelo"] == primero:
+                raise urllib.error.HTTPError(
+                    "https://openrouter.ai/api/v1/chat/completions",
+                    429, "Too Many Requests", {},
+                    io.BytesIO(b'{"error":"temporarily rate-limited upstream"}'),
+                )
+            return json.dumps({
+                "combinada": ["s1"],
+                "razones": {"s1": "dato de la mesa"},
+                "nota_minimos": "",
+                "argumentos": [],
+            })
+
+        resultado = ejecutar_debate(
+            combinada_ejemplo(), contexto_de(combinada_ejemplo()), transporte=transporte,
+        )
+        esc = [p for p in resultado["rondas"][0]["participantes"] if p["clave"] == "openrouter"][0]
+        self.assertTrue(esc["valido"])
+        self.assertEqual(esc["modelo"], siguiente)
+        self.assertEqual(esc["modelos_intentados"][:2], [primero, siguiente])
+        self.assertEqual(esc["modelos_intentados"].count(primero), 1)
+        self.assertIn("rate-limited", esc["errores"][0]["cuerpo"])
 
     def test_aviso_si_solo_responde_uno(self):
         os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI

@@ -56,7 +56,7 @@ Con `USAR_DEBATE_IA = True` en `config.py`, después de los especialistas y del 
 | --- | --- | --- | --- |
 | Gemini | `GEMINI_API_KEY` | Especialista de Fútbol | `gemini-3.5-flash-lite`, `gemini-flash-lite-latest`, `gemini-flash-latest` |
 | Groq | `GROQ_API_KEY` | Especialista de Básquet | `openai/gpt-oss-120b`, `openai/gpt-oss-20b` |
-| OpenRouter | `OPENROUTER_API_KEY` | El Escéptico | `google/gemma-4-31b-it:free`, `nvidia/nemotron-3-ultra-550b-a55b:free` |
+| OpenRouter | `OPENROUTER_API_KEY` | El Escéptico | `openrouter/free`, luego modelos `:free` de Liquid, Meta y Recursive; Nemotron al final |
 
 El de fútbol y el de básquet miran toda la combinada, no solo su deporte. El escéptico busca picks débiles, riesgos y cuotas que no cuadran con los datos. Solo advierte: no veta.
 
@@ -123,7 +123,7 @@ La clave no se escribe en el código, ni en `config.py`, ni en el informe. Solo 
 1. Entra en [openrouter.ai/keys](https://openrouter.ai/keys) y crea una cuenta.
 2. Crea una clave de API.
 3. Cópiala en `OPENROUTER_API_KEY`.
-4. El primero de la lista es `google/gemma-4-31b-it:free`, más rápido que Nemotron, que queda el último (consultado el 2026-12-10 en la [colección gratuita](https://openrouter.ai/collections/free-models)). Si un id deja de existir, cámbialo en `MODELOS_OPENROUTER` por otra variante que termine en `:free`.
+4. El primero es `openrouter/free`. Si responde 429, no se reintenta: se pasa a un modelo `:free` pequeño de otro proveedor (Liquid, Meta, Recursive). Nemotron queda el último. La lista salió del catálogo con precio 0 el 2026-12-10 (`https://openrouter.ai/api/v1/models`). Si un id deja de existir, cámbialo en `MODELOS_OPENROUTER`.
 
 ## Poner las claves en Windows
 

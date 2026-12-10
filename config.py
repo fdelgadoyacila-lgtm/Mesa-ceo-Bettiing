@@ -114,10 +114,15 @@ MODELOS_GROQ = [
     "openai/gpt-oss-120b",
     "openai/gpt-oss-20b",
 ]
-# Gemma primero: responde más rápido. Nemotron al final, por si el primero falla.
-# Si desaparecen: https://openrouter.ai/collections/free-models
+# Catálogo con precio 0 en https://openrouter.ai/api/v1/models el 2026-12-10.
+# openrouter/free elige un modelo gratuito. Luego hay uno pequeño de cada
+# upstream (Liquid, Meta, Recursive), no solo Google. Nemotron va al final.
+# Un 429 de un modelo :free no se reintenta: se pasa al siguiente.
 MODELOS_OPENROUTER = [
-    "google/gemma-4-31b-it:free",
+    "openrouter/free",
+    "liquid/lfm-3-1.7b:free",
+    "meta/muse-ember-1.1:free",
+    "recursive/flint-v1.1:free",
     "nvidia/nemotron-3-ultra-550b-a55b:free",
 ]
 
