@@ -1,60 +1,22 @@
 import json
 import sys
 from datetime import datetime
-from pathlib import Path
 
-NOMBRE_MESA = "MESA CEO BETTING"
-ARCHIVO = Path(__file__).resolve().parent / "combinada.json"
+from config import (ARCHIVO_ENTRADA, ARCHIVO_HISTORIAL, CARPETA_INFORMES, ESPECIALISTAS,
+                    NOMBRE_MESA, STAKE_SIMULADO, ZONA_HORARIA)
+from especialistas.director import Director
+from fuentes import obtener_datos
+from utilidades import a_fecha, a_numero
 
 CAMPOS = ["deporte", "evento", "fecha", "mercado", "seleccion", "cuota"]
-ETIQUETAS = {
-    "deporte": "Deporte", "evento": "Evento", "fecha": "Fecha",
-    "mercado": "Mercado", "seleccion": "Selección", "cuota": "Cuota",
-}
-
-ESPECIALISTAS = [
-    "Jefe de mesa",
-    "Estadístico general",
-    "Especialista de fútbol",
-    "Especialista de tenis",
-    "Especialista de baloncesto",
-    "Analista de mercados",
-    "Investigador histórico",
-    "Modelador matemático",
-    "El escéptico",
-]
-
-
-def a_numero(valor):
-    """Convierte 1.85, '1.85' o '1,85' en número. Devuelve None si no se puede."""
-    if isinstance(valor, bool):
-        return None
-    if isinstance(valor, (int, float)):
-        return float(valor)
-    if isinstance(valor, str):
-        try:
-            return float(valor.strip().replace(",", "."))
-        except ValueError:
-            return None
-    return None
-
-
-def a_fecha(texto):
-    """Acepta 'AAAA-MM-DD' o 'AAAA-MM-DD HH:MM'."""
-    for formato in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(str(texto).strip(), formato)
-        except ValueError:
-            pass
-    return None
 
 
 def cargar_combinada():
-    if not ARCHIVO.exists():
-        print(f"\nNo existe {ARCHIVO.name} en la carpeta del script.")
+    if not ARCHIVO_ENTRADA.exists():
+        print(f"\nNo existe {ARCHIVO_ENTRADA}.")
         return None
     try:
-        return json.loads(ARCHIVO.read_text(encoding="utf-8"))
+        return json.loads(ARCHIVO_ENTRADA.read_text(encoding="utf-8"))
     except json.JSONDecodeError as e:
         print(f"El JSON está mal escrito (línea {e.lineno}, columna {e.colno}): {e.msg}")
     except OSError as e:
@@ -72,8 +34,7 @@ def validar_combinada(datos):
     if not isinstance(selecciones, list) or not selecciones:
         return ["La combinada no contiene selecciones."], avisos
 
-    hoy = datetime.now().date()
-    eventos_vistos = {}
+    hoy = datetime.now(ZONA_HORARIA).date()
 
     for n, sel in enumerate(selecciones, 1):
         if not isinstance(sel, dict):
@@ -85,8 +46,8 @@ def validar_combinada(datos):
             if valor is None or (isinstance(valor, str) and not valor.strip()):
                 errores.append(f"Selección {n}: falta '{campo}' o está vacío.")
 
-        cuota = a_numero(sel.get("cuota"))
         if sel.get("cuota") is not None:
+            cuota = a_numero(sel["cuota"])
             if cuota is None:
                 errores.append(f"Selección {n}: la cuota no es un número.")
             elif cuota <= 1:
@@ -101,74 +62,95 @@ def validar_combinada(datos):
             elif fecha.date() < hoy:
                 avisos.append(f"Selección {n}: la fecha ya pasó.")
 
-        evento = str(sel.get("evento", "")).strip().lower()
-        if evento:
-            if evento in eventos_vistos:
-                avisos.append(
-                    f"Selección {n}: es el mismo evento que la selección {eventos_vistos[evento]}. "
-                    "Sus resultados dependen entre sí y muchas casas no lo permiten."
-                )
-            else:
-                eventos_vistos[evento] = n
-
     return errores, avisos
 
 
-def mostrar_combinada(datos):
-    print("\n========== COMBINADA RECIBIDA ==========")
-    cuota_total = 1.0
+def mostrar_informe(contexto):
+    print("\n========== INFORME DE LA MESA ==========")
+    for op in contexto["opiniones"]:
+        marca = " [ESTIMADO]" if op.estimado else ""
+        print(f"\n{op.nombre}{marca}: {op.resumen}")
+        for nota in op.notas:
+            print("  -", nota)
+        for nivel, texto in op.advertencias:
+            print(f"  ! [{nivel.upper()}] {texto}")
+        if op.fuentes:
+            print("  Fuentes:", ", ".join(sorted(set(op.fuentes))))
 
-    for n, sel in enumerate(datos["selecciones"], 1):
-        cuota = sel["cuota"]
-        cuota_total *= cuota
+    print(f"\nCuota combinada: {contexto['cuota_total']:.2f}")
+    print(f"VEREDICTO: {contexto['veredicto']}")
+    print("Esto es una simulación. No es una apuesta real.")
 
-        print(f"\nSelección {n}")
-        for campo in CAMPOS:
-            print(f"  {ETIQUETAS[campo]}: {sel[campo]}")
-        print(f"  Probabilidad que marca la cuota: {100 / cuota:.1f} %")
 
-        mercado = sel.get("cuotas_mercado")
-        if isinstance(mercado, list) and len(mercado) >= 2:
-            cuotas = [a_numero(c) for c in mercado]
-            if all(c is not None and c > 1 for c in cuotas):
-                margen = sum(1 / c for c in cuotas) - 1
-                print(f"  Margen de la casa en este mercado: {margen * 100:.1f} %")
+def guardar_informe(combinada, contexto):
+    CARPETA_INFORMES.mkdir(parents=True, exist_ok=True)
+    ahora = datetime.now(ZONA_HORARIA)
+    informe = {
+        "mesa": NOMBRE_MESA,
+        "fecha": ahora.isoformat(timespec="seconds"),
+        "modo": "simulación",
+        "combinada": combinada,
+        "cuota_total": round(contexto["cuota_total"], 4),
+        "prob_combinada_estimada": contexto.get("prob_combinada"),
+        "valor_esperado_estimado": contexto.get("valor_esperado"),
+        "veredicto": contexto["veredicto"],
+        "opiniones": [op.a_dict() for op in contexto["opiniones"]],
+    }
+    ruta = CARPETA_INFORMES / f"informe_{ahora:%Y%m%d_%H%M%S}.json"
+    ruta.write_text(json.dumps(informe, ensure_ascii=False, indent=2), encoding="utf-8")
+    return ruta, informe
 
-    print(f"\nCuota combinada: {cuota_total:.2f}")
-    print(f"Probabilidad que marcan las cuotas para la combinada: {100 / cuota_total:.2f} %")
-    print("(Sale de las cuotas de la casa, con su margen incluido. No es una predicción.)")
+
+def anotar_historial(informe, ruta):
+    ARCHIVO_HISTORIAL.parent.mkdir(parents=True, exist_ok=True)
+    historial = []
+    if ARCHIVO_HISTORIAL.exists():
+        try:
+            historial = json.loads(ARCHIVO_HISTORIAL.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            print("historial.json está dañado; no lo toco para no perder datos.")
+            return
+    historial.append({
+        "fecha": informe["fecha"],
+        "informe": ruta.name,
+        "cuota_total": informe["cuota_total"],
+        "veredicto": informe["veredicto"],
+        "stake_simulado": STAKE_SIMULADO,
+        "resultado": None,   # complétalo cuando termine: "ganada" o "perdida"
+    })
+    ARCHIVO_HISTORIAL.write_text(json.dumps(historial, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def iniciar_mesa():
     print("=" * 45)
     print(NOMBRE_MESA)
     print("=" * 45)
+    print("\nEspecialistas:")
+    for n, rol in enumerate(ESPECIALISTAS.values(), 1):
+        print(f"{n}. {rol}")
 
-    print("\nEspecialistas registrados (análisis todavía no activado):")
-    for n, especialista in enumerate(ESPECIALISTAS, 1):
-        print(f"{n}. {especialista}")
-
-    datos = cargar_combinada()
-    if datos is None:
+    combinada = cargar_combinada()
+    if combinada is None:
         return 1
 
-    errores, avisos = validar_combinada(datos)
+    errores, avisos = validar_combinada(combinada)
     if errores:
         print("\nERRORES EN LA COMBINADA:")
         for e in errores:
             print("-", e)
         return 1
-
-    mostrar_combinada(datos)
-
     if avisos:
         print("\nAVISOS:")
         for a in avisos:
             print("-", a)
 
-    print("\nRECEPCIÓN COMPLETADA. Formato validado.")
-    print("Los análisis estadísticos todavía no están activados.")
-    print("No se inventarán estadísticas ni probabilidades.")
+    datos = obtener_datos(combinada["selecciones"])
+    contexto = Director().ejecutar(combinada, datos)
+
+    mostrar_informe(contexto)
+    ruta, informe = guardar_informe(combinada, contexto)
+    anotar_historial(informe, ruta)
+    print(f"\nInforme guardado en {ruta}")
     return 0
 
 
