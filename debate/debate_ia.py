@@ -26,14 +26,17 @@ def clasificar_deporte(nombre):
 
 
 class Reloj:
-    """Presupuesto del debate. No arranca trabajo nuevo si ya se agotó."""
+    """Presupuesto. No arranca trabajo nuevo si ya se agotó."""
 
-    def __init__(self, segundos):
+    def __init__(self, segundos=None, limite_abs=None):
         self.inicio = time.monotonic()
-        self.limite = segundos
+        if limite_abs is None:
+            self._fin = self.inicio + (config.TIEMPO_MAX_DEBATE if segundos is None else segundos)
+        else:
+            self._fin = limite_abs
 
     def queda(self):
-        return self.limite - (time.monotonic() - self.inicio)
+        return self._fin - time.monotonic()
 
     def agotado(self):
         return self.queda() <= 0
@@ -489,6 +492,40 @@ def _partir_mensajes(mensajes):
     return "\n".join(sistema).strip(), "\n".join(usuario).strip()
 
 
+def _mensajes_groq(mensajes):
+    """Groq gpt-oss: system + user, y la palabra JSON en el mensaje del usuario."""
+    sistema, usuario = _partir_mensajes(mensajes)
+    if "JSON" not in usuario:
+        usuario = (usuario + "\nResponde solo con JSON.").strip()
+    if sistema and "JSON" not in sistema:
+        sistema = sistema + "\nResponde en JSON."
+    salida = []
+    if sistema:
+        salida.append({"role": "system", "content": sistema})
+    salida.append({"role": "user", "content": usuario or "Responde en JSON."})
+    return salida
+
+
+def _texto_error_http(exc):
+    """Cuerpo del error, recortado. Nunca incluye la clave."""
+    try:
+        bruto = exc.read()
+    except Exception:
+        bruto = b""
+    if isinstance(bruto, bytes):
+        texto = bruto.decode("utf-8", errors="replace")
+    else:
+        texto = str(bruto or "")
+    texto = " ".join(texto.split())
+    for proveedor in _proveedores():
+        clave = _clave_env(proveedor)
+        if clave and len(clave) >= 8 and clave in texto:
+            texto = texto.replace(clave, "***")
+    if len(texto) > 300:
+        texto = texto[:300]
+    return texto
+
+
 def construir_peticion(proveedor, mensajes):
     """URL, cabeceras y cuerpo. La clave va en la cabecera, nunca en la URL."""
     clave_api = _clave_env(proveedor)
@@ -518,11 +555,26 @@ def construir_peticion(proveedor, mensajes):
         return url, cabeceras, cuerpo
 
     url = proveedor["base_url"].rstrip("/") + "/chat/completions"
-    cuerpo = {"model": modelo, "messages": mensajes}
     if proveedor.get("clave") == "groq":
-        cuerpo["max_completion_tokens"] = tope
-    else:
-        cuerpo["max_tokens"] = tope
+        # Forma mínima de la documentación de Groq para gpt-oss.
+        # reasoning_effort es un texto, no el objeto "reasoning" de OpenRouter.
+        # json_object exige que el mensaje contenga la palabra JSON.
+        cuerpo = {
+            "model": modelo,
+            "messages": _mensajes_groq(mensajes),
+            "max_completion_tokens": tope,
+            "response_format": {"type": "json_object"},
+            "reasoning_effort": "low",
+        }
+        cabeceras = {
+            "Authorization": "Bearer " + clave_api,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "MesaCEOBetting/1.0",
+        }
+        return url, cabeceras, cuerpo
+
+    cuerpo = {"model": modelo, "messages": mensajes, "max_tokens": tope}
     if proveedor.get("temperatura") is not None:
         cuerpo["temperature"] = proveedor["temperatura"]
     if proveedor.get("json_object"):
@@ -857,7 +909,7 @@ def evaluar_ticket(selecciones, datos_previos=None):
     }
 
 
-def ejecutar_debate(combinada, contexto, transporte=None):
+def ejecutar_debate(combinada, contexto, transporte=None, presupuesto=None):
     if not config.USAR_DEBATE_IA:
         return _inactivo("USAR_DEBATE_IA está desactivado.", [])
 
@@ -893,18 +945,26 @@ def ejecutar_debate(combinada, contexto, transporte=None):
     espera = config.ESPERA_REINTENTO_DEBATE
     llamadas = [0]
     candado = threading.Lock()
-    reloj = Reloj(config.TIEMPO_MAX_DEBATE)
+    fin_debate = time.monotonic() + config.TIEMPO_MAX_DEBATE
+    if presupuesto is not None:
+        fin_debate = min(fin_debate, presupuesto._fin)
+    reloj = Reloj(limite_abs=fin_debate)
     tiempo_agotado = False
+    tiempos = []
 
     def pedir(proveedor, mensajes):
         return _pedir_con_respaldo(
             proveedor, mensajes, transporte, espera, llamadas, ids_validos, reloj, candado,
         )
 
+    marca = time.monotonic()
     ronda1, corto = _ronda(1, disponibles, catalogo, contexto, {}, ids_validos, pedir, reloj)
+    tiempos.append({"etapa": "ronda 1", "segundos": round(time.monotonic() - marca, 2)})
     tiempo_agotado = tiempo_agotado or corto
     propias = {p["clave"]: _resumen_para_otros(p) for p in ronda1}
+    marca = time.monotonic()
     ronda2, corto = _ronda(2, disponibles, catalogo, contexto, propias, ids_validos, pedir, reloj)
+    tiempos.append({"etapa": "ronda 2", "segundos": round(time.monotonic() - marca, 2)})
     tiempo_agotado = tiempo_agotado or corto
 
     resultado = {
@@ -921,6 +981,7 @@ def ejecutar_debate(combinada, contexto, transporte=None):
             {"numero": 2, "titulo": "Réplica y combinada revisada", "participantes": ronda2},
         ],
         "llamadas": llamadas[0],
+        "tiempos": tiempos,
         "consenso": None,
         "combinada_grande": None,
         "combinada_normal": None,
@@ -1011,19 +1072,26 @@ def _pedir_con_respaldo(proveedor, mensajes, transporte, espera, llamadas, ids_v
     """
     modelos = _lista_modelos(proveedor.get("modelos") or proveedor.get("modelo"))
     intentados = []
+    errores = []
     ultimo = "sin modelos configurados" if not modelos else "sin respuesta"
+
+    def anotar(modelo_id, error, cuerpo=""):
+        nonlocal ultimo
+        ultimo = error
+        errores.append({"modelo": modelo_id, "error": error, "cuerpo": cuerpo})
 
     for indice, modelo in enumerate(modelos):
         if reloj is not None and reloj.agotado():
-            ultimo = "tiempo agotado"
+            anotar(modelo, "tiempo agotado")
             break
-        if reloj is not None and indice > 0 and reloj.agotado():
-            ultimo = "tiempo agotado"
+        # El de reserva no arranca si no da tiempo a una llamada corta.
+        if indice > 0 and reloj is not None and reloj.queda() < config.TIEMPO_MIN_RESPALDO:
+            anotar(modelo, "tiempo agotado")
             break
         intento = 0
         while intento < 2:
             if reloj is not None and reloj.agotado():
-                ultimo = "tiempo agotado"
+                anotar(modelo, "tiempo agotado")
                 break
             intento += 1
             _anotar_llamada(llamadas, candado)
@@ -1031,57 +1099,63 @@ def _pedir_con_respaldo(proveedor, mensajes, transporte, espera, llamadas, ids_v
             copia = dict(proveedor)
             copia["modelo"] = modelo
             if reloj is not None:
-                copia["timeout"] = reloj.timeout_llamada()
+                tope = reloj.timeout_llamada()
+                if indice > 0:
+                    tope = min(tope, config.TIEMPO_MIN_RESPALDO)
+                copia["timeout"] = tope
             try:
                 texto = transporte(copia, mensajes)
             except urllib.error.HTTPError as e:
-                try:
-                    e.read()
-                except OSError:
-                    pass
-                ultimo = f"HTTP {e.code}"
+                cuerpo = _texto_error_http(e)
+                anotar(modelo, f"HTTP {e.code}", cuerpo)
                 if e.code in (401, 403):
-                    return _fallo(ultimo, intentados)
-                if _es_sobrecarga(e.code) and intento == 1:
-                    if reloj is not None and reloj.agotado():
-                        ultimo = "tiempo agotado"
+                    return _fallo(ultimo, intentados, errores)
+                # El modelo de reserva no se reintenta: ya es el plan B.
+                if _es_sobrecarga(e.code) and intento == 1 and indice == 0:
+                    if reloj is not None and reloj.queda() < config.TIEMPO_MIN_RESPALDO:
+                        anotar(modelo, "tiempo agotado")
                         break
-                    pausa = espera
-                    if reloj is not None:
-                        pausa = min(espera, max(0.0, reloj.queda()))
+                    pausa = espera if reloj is None else min(espera, max(0.0, reloj.queda()))
                     time.sleep(pausa)
                     continue
                 break
             except (urllib.error.URLError, TimeoutError, OSError, ValueError):
-                ultimo = "error de red"
-                if intento == 1:
-                    if reloj is not None and reloj.agotado():
-                        ultimo = "tiempo agotado"
+                anotar(modelo, "error de red")
+                if intento == 1 and indice == 0:
+                    if reloj is not None and reloj.queda() < config.TIEMPO_MIN_RESPALDO:
+                        anotar(modelo, "tiempo agotado")
                         break
                     time.sleep(espera if reloj is None else min(espera, max(0.0, reloj.queda())))
                     continue
                 break
 
             if not isinstance(texto, str) or not texto.strip():
-                ultimo = "respuesta vacía"
+                anotar(modelo, "respuesta vacía")
                 break
             if ids_validos is not None and interpretar_respuesta(texto, ids_validos) is None:
-                ultimo = "JSON inválido"
+                anotar(modelo, "JSON inválido")
                 break
             return {
                 "ok": True,
                 "texto": texto,
                 "modelo": modelo,
                 "intentados": intentados,
+                "errores": errores,
             }
         if ultimo == "tiempo agotado":
             break
 
-    return _fallo(ultimo, intentados)
+    return _fallo(ultimo, intentados, errores)
 
 
-def _fallo(error, intentados):
-    return {"ok": False, "error": error, "modelo": None, "intentados": intentados}
+def _fallo(error, intentados, errores=None):
+    return {
+        "ok": False,
+        "error": error,
+        "modelo": None,
+        "intentados": intentados,
+        "errores": errores or [],
+    }
 
 
 def _ficha_vacia(proveedor, error=None):
@@ -1095,6 +1169,7 @@ def _ficha_vacia(proveedor, error=None):
     ficha["ids_ignorados"] = []
     ficha["texto"] = ""
     ficha["modelos_intentados"] = []
+    ficha["errores"] = []
     ficha["modelo"] = None
     return ficha
 
@@ -1102,6 +1177,7 @@ def _ficha_vacia(proveedor, error=None):
 def _cerrar_respuesta(proveedor, respuesta, ids_validos):
     ficha = _ficha_vacia(proveedor, None if respuesta.get("ok") else respuesta.get("error"))
     ficha["modelos_intentados"] = list(respuesta.get("intentados") or [])
+    ficha["errores"] = list(respuesta.get("errores") or [])
     ficha["modelo"] = respuesta.get("modelo") if respuesta.get("ok") else None
     if not respuesta.get("ok"):
         return ficha
@@ -1398,7 +1474,9 @@ def _imprimir_participante(p):
         print(f"  No respondió en esta ronda ({p.get('error') or 'sin respuesta'}).")
         if intentados:
             print("  Se probó:", ", ".join(intentados))
-        return
+    for err in p.get("errores") or []:
+        if err.get("cuerpo"):
+            print(f"  {err.get('modelo')} {err.get('error')}: {err.get('cuerpo')}")
     if not p.get("valido"):
         return
     ids = p.get("combinada") or []

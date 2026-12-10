@@ -47,7 +47,7 @@ _cache_lock = threading.Lock()
 _limite_monotonic = None
 
 
-def completar_desde_espn(selecciones, datos):
+def completar_desde_espn(selecciones, datos, presupuesto=None):
     """Rellena `datos` solo en las selecciones que todavía no tienen ficha.
 
     Las selecciones se consultan a la vez. Si el plazo se acaba, el resto
@@ -65,7 +65,10 @@ def completar_desde_espn(selecciones, datos):
 
     global _limite_monotonic
     anterior = _limite_monotonic
-    _limite_monotonic = time.monotonic() + TIEMPO_MAX_ESPN
+    fin = time.monotonic() + TIEMPO_MAX_ESPN
+    if presupuesto is not None:
+        fin = min(fin, presupuesto._fin)
+    _limite_monotonic = fin
     try:
         _prefetch_ligas(pendientes)
         trabajadores = min(8, len(pendientes))

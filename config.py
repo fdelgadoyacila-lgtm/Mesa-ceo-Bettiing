@@ -66,10 +66,13 @@ CUOTA_NORMAL_MAX = 12
 # Con 12 se prueban 4096 combinaciones, más un añadido del resto.
 BUSQUEDA_NORMAL_CANDIDATOS = 12
 
-# Segundos de cada llamada a un modelo, y tope de todo el debate.
-# Con ESPN por debajo de 20 s, el recorrido cabe en 3 minutos.
+# Tope duro de todo el programa, desde el arranque hasta el informe.
+TIEMPO_MAX_TOTAL = 170
+# Segundos de cada llamada a un modelo, y tope solo del debate.
 TIMEOUT_LLAMADA_IA = 40
-TIEMPO_MAX_DEBATE = 150
+TIEMPO_MAX_DEBATE = 120
+# Un modelo de reserva no arranca si queda menos de esto: evita otra espera de 40 s.
+TIEMPO_MIN_RESPALDO = 12
 TIMEOUT_DEBATE = TIMEOUT_LLAMADA_IA
 ESPERA_REINTENTO_DEBATE = 3
 # La carga de ESPN (en paralelo) no pasa de este tope.
@@ -95,10 +98,11 @@ URL_OPENROUTER = "https://openrouter.ai/api/v1"
 # Lista de modelos por proveedor. Un 429 o un 5xx se reintenta una vez y sigue
 # el siguiente. Un 400, 404, 413 u otro 4xx (salvo 401 y 403) pasa al siguiente
 # sin reintentar el mismo. 401 y 403 saltan el proveedor.
+# El lite va primero: en una corrida real los dos anteriores fallaron y este respondió.
 MODELOS_GEMINI = [
+    "gemini-flash-lite-latest",
     "gemini-flash-latest",
     "gemini-2.5-flash",
-    "gemini-flash-lite-latest",
 ]
 MODELOS_GROQ = [
     "openai/gpt-oss-120b",

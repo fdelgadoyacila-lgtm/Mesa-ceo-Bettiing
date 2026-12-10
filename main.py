@@ -6,8 +6,9 @@ from datetime import datetime
 from pathlib import Path
 
 from config import (ARCHIVO_ENTRADA, ARCHIVO_HISTORIAL, CARPETA_INFORMES, ESPECIALISTAS,
-                    NOMBRE_MESA, STAKE_SIMULADO, USAR_DEBATE_IA, USAR_ESPN, ZONA_HORARIA)
-from debate.debate_ia import ejecutar_debate, mostrar_debate
+                    NOMBRE_MESA, STAKE_SIMULADO, TIEMPO_MAX_TOTAL, USAR_DEBATE_IA, USAR_ESPN,
+                    ZONA_HORARIA)
+from debate.debate_ia import Reloj, ejecutar_debate, mostrar_debate
 from especialistas.director import Director
 from fuentes import obtener_datos
 from fuentes.espn import completar_desde_espn
@@ -134,6 +135,7 @@ def guardar_informe(combinada, contexto, datos):
         "veredicto": contexto["veredicto"],
         "datos": datos_para_informe(datos),
         "opiniones": [op.a_dict() for op in contexto["opiniones"]],
+        "tiempos": contexto.get("tiempos") or [],
     }
     if contexto.get("debate") is not None:
         informe["debate"] = contexto["debate"]
@@ -172,15 +174,27 @@ def anotar_historial(informe, ruta):
     ARCHIVO_HISTORIAL.write_text(json.dumps(historial, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def _etapa(tiempos, nombre, inicio):
+    segundos = round(time.monotonic() - inicio, 2)
+    tiempos.append({"etapa": nombre, "segundos": segundos})
+    print(f"Etapa {nombre}: {segundos:.1f} s")
+    return time.monotonic()
+
+
 def iniciar_mesa():
     inicio = time.monotonic()
     try:
-        return _correr_mesa()
+        return _correr_mesa(inicio)
     finally:
         print(f"\nTiempo total: {time.monotonic() - inicio:.1f} s")
 
 
-def _correr_mesa():
+def _correr_mesa(inicio):
+    import config as configuracion
+    presupuesto = Reloj(limite_abs=inicio + TIEMPO_MAX_TOTAL)
+    configuracion.SEGUNDOS_RESTANTES = presupuesto.queda
+    tiempos = []
+    marca = time.monotonic()
     print("=" * 45)
     print(NOMBRE_MESA)
     print("=" * 45)
@@ -203,19 +217,39 @@ def _correr_mesa():
         for a in avisos:
             print("-", a)
 
+    marca = _etapa(tiempos, "carga", marca)
     datos = obtener_datos(combinada["selecciones"])
-    if USAR_ESPN:
-        completar_desde_espn(combinada["selecciones"], datos)
+    if USAR_ESPN and not presupuesto.agotado():
+        completar_desde_espn(combinada["selecciones"], datos, presupuesto)
+    elif USAR_ESPN:
+        print("ESPN: tiempo agotado")
+    marca = _etapa(tiempos, "espn", marca)
+    if presupuesto.agotado():
+        print("tiempo agotado")
     contexto = Director().ejecutar(combinada, datos)
-    if USAR_DEBATE_IA:
-        contexto["debate"] = ejecutar_debate(combinada, contexto)
-    else:
+    marca = _etapa(tiempos, "mesa", marca)
+    if not USAR_DEBATE_IA:
         contexto["debate"] = {
             "activo": False,
             "motivo": "USAR_DEBATE_IA está desactivado.",
             "omitidos": [],
             "disponibles": [],
         }
+    elif presupuesto.agotado():
+        contexto["debate"] = {
+            "activo": False,
+            "motivo": "tiempo agotado",
+            "tiempo_agotado": True,
+            "omitidos": [],
+            "disponibles": [],
+        }
+    else:
+        contexto["debate"] = ejecutar_debate(combinada, contexto, presupuesto=presupuesto)
+    marca = _etapa(tiempos, "debate", marca)
+    contexto["tiempos"] = tiempos
+    debate = contexto.get("debate") or {}
+    for fila in debate.get("tiempos") or []:
+        print(f"Etapa debate/{fila['etapa']}: {fila['segundos']:.1f} s")
 
     mostrar_informe(contexto)
     mostrar_debate(contexto.get("debate"))

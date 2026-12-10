@@ -1,7 +1,23 @@
 import random
 
-from config import SIMULACIONES, SEMILLA
+import config
+from config import SEMILLA, SIMULACIONES
 from especialistas.base import Especialista, Opinion
+
+
+def simulaciones_segun_tiempo():
+    """Baja el Monte Carlo si ya queda poco del presupuesto total."""
+    consultar = getattr(config, "SEGUNDOS_RESTANTES", None)
+    queda = consultar() if callable(consultar) else None
+    if not isinstance(queda, (int, float)) or isinstance(queda, bool):
+        return SIMULACIONES
+    if queda < 8:
+        return min(SIMULACIONES, 500)
+    if queda < 20:
+        return min(SIMULACIONES, 2_000)
+    if queda < 45:
+        return min(SIMULACIONES, 5_000)
+    return SIMULACIONES
 
 
 class Modelador(Especialista):
@@ -24,9 +40,10 @@ class Modelador(Especialista):
         for p in lista:
             p_directa *= p
 
+        n_sims = simulaciones_segun_tiempo()
         rng = random.Random(SEMILLA)
-        ganadas = sum(1 for _ in range(SIMULACIONES) if all(rng.random() < p for p in lista))
-        p_simulada = ganadas / SIMULACIONES
+        ganadas = sum(1 for _ in range(n_sims) if all(rng.random() < p for p in lista))
+        p_simulada = ganadas / n_sims
 
         valor_esperado = p_directa * contexto["cuota_total"] - 1
         contexto["prob_combinada"] = p_directa
@@ -36,7 +53,7 @@ class Modelador(Especialista):
         op.probabilidades = {"combinada": p_directa}
         op.notas += [
             f"Probabilidad estimada de la combinada (cálculo directo): {p_directa:.2%}.",
-            f"Probabilidad estimada ({SIMULACIONES:,} simulaciones): {p_simulada:.2%}.",
+            f"Probabilidad estimada ({n_sims:,} simulaciones): {p_simulada:.2%}.",
             f"Valor esperado por cada 1 apostado: {valor_esperado:+.2%}.",
             "Supone que las selecciones son independientes entre sí.",
         ]

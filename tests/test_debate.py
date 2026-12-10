@@ -128,8 +128,9 @@ class TestConfig(Base):
         self.assertEqual(self._cfg["CUOTA_NORMAL_MIN"], 10)
         self.assertEqual(self._cfg["CUOTA_NORMAL_MAX"], 12)
         self.assertEqual(config.MODELOS_GEMINI, [
-            "gemini-flash-latest", "gemini-2.5-flash", "gemini-flash-lite-latest",
+            "gemini-flash-lite-latest", "gemini-flash-latest", "gemini-2.5-flash",
         ])
+        self.assertEqual(config.TIEMPO_MAX_TOTAL, 170)
         self.assertEqual(config.MODELOS_GROQ[0], "openai/gpt-oss-120b")
         self.assertTrue(config.MODELOS_GROQ)
         self.assertTrue(all(m.endswith(":free") for m in config.MODELOS_OPENROUTER))
@@ -142,7 +143,7 @@ class TestConfig(Base):
         self.assertEqual(config.MAX_TOKENS_DEBATE, 1500)
         self.assertEqual(config.MAX_TOKENS_OPENROUTER, 4000)
         self.assertEqual(config.TIMEOUT_LLAMADA_IA, 40)
-        self.assertEqual(config.TIEMPO_MAX_DEBATE, 150)
+        self.assertEqual(config.TIEMPO_MAX_DEBATE, 120)
         self.assertLess(config.TIEMPO_MAX_ESPN, 20)
         self.assertNotIn("openai", config.URL_GEMINI)
 
@@ -303,8 +304,8 @@ class TestDebateFlujo(Base):
         ])
         r1 = {p["clave"]: p for p in resultado["rondas"][0]["participantes"]}
         r2 = {p["clave"]: p for p in resultado["rondas"][1]["participantes"]}
-        self.assertEqual(r1["gemini"]["modelo"], "gemini-flash-latest")
-        self.assertEqual(r1["gemini"]["modelos_intentados"], ["gemini-flash-latest"])
+        self.assertEqual(r1["gemini"]["modelo"], config.MODELOS_GEMINI[0])
+        self.assertEqual(r1["gemini"]["modelos_intentados"], [config.MODELOS_GEMINI[0]])
         self.assertEqual(r1["gemini"]["combinada"], ["s1", "s2"])
         self.assertEqual(r2["gemini"]["combinada"], ["s1"])
         self.assertEqual(r2["groq"]["combinada"], ["s1"])
@@ -399,8 +400,8 @@ class TestDebateFlujo(Base):
         groq = resultado["rondas"][0]["participantes"][1]
         self.assertTrue(gemini["valido"])
         self.assertTrue(groq["valido"])
-        self.assertEqual(gemini["modelo"], "gemini-flash-latest")
-        self.assertEqual(gemini["modelos_intentados"], ["gemini-flash-latest", "gemini-flash-latest"])
+        self.assertEqual(gemini["modelo"], config.MODELOS_GEMINI[0])
+        self.assertEqual(gemini["modelos_intentados"], [config.MODELOS_GEMINI[0], config.MODELOS_GEMINI[0]])
         self.assertEqual(groq["modelo"], config.MODELOS_GROQ[0])
         self.assertEqual(resultado["llamadas"], 6)
         volcado = json.dumps(resultado, ensure_ascii=False)
@@ -422,7 +423,13 @@ class TestDebateFlujo(Base):
         resultado = ejecutar_debate(combinada, contexto_de(combinada), transporte=transporte)
         self.assertTrue(resultado["activo"])
         por_clave = {"gemini": config.MODELOS_GEMINI, "groq": config.MODELOS_GROQ}
-        self.assertEqual(resultado["llamadas"], sum(len(m) for m in por_clave.values()) * 2 * 2)
+        def esperados(modelos):
+            return [modelos[0], modelos[0]] + list(modelos[1:])
+
+        self.assertEqual(
+            resultado["llamadas"],
+            sum(len(esperados(m)) for m in por_clave.values()) * 2,
+        )
         self.assertIsNone(resultado["consenso"])
         for ronda in resultado["rondas"]:
             for p in ronda["participantes"]:
@@ -431,7 +438,7 @@ class TestDebateFlujo(Base):
                 self.assertIsNone(p["modelo"])
                 self.assertEqual(p["error"], "HTTP 429")
                 self.assertEqual(p["texto"], "")
-                self.assertEqual(p["modelos_intentados"], [m for m in por_clave[p["clave"]] for _ in range(2)])
+                self.assertEqual(p["modelos_intentados"], esperados(por_clave[p["clave"]]))
 
     def test_503_prueba_el_siguiente_modelo(self):
         os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI
@@ -440,7 +447,7 @@ class TestDebateFlujo(Base):
 
         def transporte(proveedor, mensajes):
             vistos.append((proveedor["clave"], proveedor["modelo"]))
-            if proveedor["clave"] == "gemini" and proveedor["modelo"] == "gemini-flash-latest":
+            if proveedor["clave"] == "gemini" and proveedor["modelo"] == config.MODELOS_GEMINI[0]:
                 raise urllib.error.HTTPError(
                     "https://example.test/chat/completions",
                     503, "model is currently experiencing high demand", {}, io.BytesIO(b""),
@@ -455,14 +462,14 @@ class TestDebateFlujo(Base):
         resultado = ejecutar_debate(combinada_ejemplo(), contexto_de(combinada_ejemplo()), transporte=transporte)
         gemini = resultado["rondas"][0]["participantes"][0]
         self.assertTrue(gemini["valido"])
-        self.assertEqual(gemini["modelo"], "gemini-2.5-flash")
+        self.assertEqual(gemini["modelo"], config.MODELOS_GEMINI[1])
         self.assertEqual(gemini["modelos_intentados"], [
-            "gemini-flash-latest", "gemini-flash-latest", "gemini-2.5-flash",
+            config.MODELOS_GEMINI[0], config.MODELOS_GEMINI[0], config.MODELOS_GEMINI[1],
         ])
-        self.assertNotIn("gemini-flash-lite-latest", gemini["modelos_intentados"])
+        self.assertNotIn(config.MODELOS_GEMINI[2], gemini["modelos_intentados"])
         self.assertEqual(
             [modelo for clave, modelo in vistos if clave == "gemini"][:3],
-            ["gemini-flash-latest", "gemini-flash-latest", "gemini-2.5-flash"],
+            [config.MODELOS_GEMINI[0], config.MODELOS_GEMINI[0], config.MODELOS_GEMINI[1]],
         )
         groq = resultado["rondas"][0]["participantes"][1]
         self.assertEqual(groq["modelo"], config.MODELOS_GROQ[0])
@@ -482,7 +489,30 @@ class TestDebateFlujo(Base):
         gemini = resultado["rondas"][0]["participantes"][0]
         self.assertIsNone(gemini["modelo"])
         self.assertEqual(gemini["error"], "HTTP 401")
-        self.assertEqual(gemini["modelos_intentados"], ["gemini-flash-latest"])
+        self.assertEqual(gemini["modelos_intentados"], [config.MODELOS_GEMINI[0]])
+
+    def test_guarda_el_cuerpo_del_error_sin_la_clave(self):
+        os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI
+        os.environ["GROQ_API_KEY"] = SECRETO_GROQ
+        basura = ("parametro no soportado " + SECRETO_GEMINI + " ") * 30
+
+        def transporte(proveedor, mensajes):
+            raise urllib.error.HTTPError(
+                "https://example.test", 400, "Bad Request", {},
+                io.BytesIO(basura.encode("utf-8")),
+            )
+
+        resultado = ejecutar_debate(
+            combinada_ejemplo(), contexto_de(combinada_ejemplo()), transporte=transporte,
+        )
+        errores = resultado["rondas"][0]["participantes"][0]["errores"]
+        self.assertTrue(errores)
+        self.assertEqual(errores[0]["error"], "HTTP 400")
+        self.assertLessEqual(len(errores[0]["cuerpo"]), 300)
+        self.assertIn("parametro no soportado", errores[0]["cuerpo"])
+        self.assertNotIn(SECRETO_GEMINI, errores[0]["cuerpo"])
+        self.assertNotIn(SECRETO_GEMINI, json.dumps(resultado))
+        self.assertIn("***", errores[0]["cuerpo"])
 
     def test_404_y_413_pasan_al_siguiente_sin_reintentar(self):
         for codigo in (404, 413, 400):
@@ -493,7 +523,8 @@ class TestDebateFlujo(Base):
 
                 def transporte(proveedor, mensajes, codigo=codigo, vistos=vistos):
                     vistos.append(proveedor["modelo"])
-                    if proveedor["clave"] == "gemini" and proveedor["modelo"] == "gemini-flash-latest":
+                    primero = config.MODELOS_GEMINI[0]
+                    if proveedor["clave"] == "gemini" and proveedor["modelo"] == primero:
                         raise urllib.error.HTTPError(
                             "https://example.test", codigo, "error", {}, io.BytesIO(b""),
                         )
@@ -509,18 +540,18 @@ class TestDebateFlujo(Base):
                 )
                 gemini = resultado["rondas"][0]["participantes"][0]
                 self.assertTrue(gemini["valido"])
-                self.assertEqual(gemini["modelo"], "gemini-2.5-flash")
+                self.assertEqual(gemini["modelo"], config.MODELOS_GEMINI[1])
                 self.assertEqual(gemini["modelos_intentados"], [
-                    "gemini-flash-latest", "gemini-2.5-flash",
+                    config.MODELOS_GEMINI[0], config.MODELOS_GEMINI[1],
                 ])
-                self.assertEqual(vistos[:2], ["gemini-flash-latest", "gemini-2.5-flash"])
+                self.assertEqual(vistos[:2], [config.MODELOS_GEMINI[0], config.MODELOS_GEMINI[1]])
 
     def test_json_invalido_prueba_el_siguiente_modelo(self):
         os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI
         os.environ["GROQ_API_KEY"] = SECRETO_GROQ
 
         def transporte(proveedor, mensajes):
-            if proveedor["clave"] == "gemini" and proveedor["modelo"] == "gemini-flash-latest":
+            if proveedor["clave"] == "gemini" and proveedor["modelo"] == config.MODELOS_GEMINI[0]:
                 return "razonamiento largo sin el objeto pedido"
             return json.dumps({
                 "combinada": ["s1"],
@@ -534,7 +565,7 @@ class TestDebateFlujo(Base):
         )
         gemini = resultado["rondas"][0]["participantes"][0]
         self.assertTrue(gemini["valido"])
-        self.assertEqual(gemini["modelo"], "gemini-2.5-flash")
+        self.assertEqual(gemini["modelo"], config.MODELOS_GEMINI[1])
         self.assertEqual(gemini["combinada"], ["s1"])
 
     def test_extrae_el_ultimo_json(self):
@@ -604,9 +635,22 @@ class TestDebateFlujo(Base):
 
         groq = dict(proveedores["groq"])
         groq["modelo"] = groq["modelos"][0]
-        _, _, cuerpo_groq = construir_peticion(groq, [])
+        _, _, cuerpo_groq = construir_peticion(groq, [
+            {"role": "system", "content": "Eres el analista."},
+            {"role": "user", "content": "Elige picks."},
+        ])
+        self.assertEqual(set(cuerpo_groq), {
+            "model", "messages", "max_completion_tokens", "response_format", "reasoning_effort",
+        })
         self.assertEqual(cuerpo_groq["max_completion_tokens"], 1500)
         self.assertEqual(cuerpo_groq["response_format"], {"type": "json_object"})
+        self.assertEqual(cuerpo_groq["reasoning_effort"], "low")
+        self.assertNotIn("reasoning", cuerpo_groq)
+        self.assertNotIn("max_tokens", cuerpo_groq)
+        self.assertNotIn("temperature", cuerpo_groq)
+        self.assertTrue(any("JSON" in m["content"] for m in cuerpo_groq["messages"]))
+        self.assertEqual(cuerpo_groq["messages"][0]["role"], "system")
+        self.assertEqual(cuerpo_groq["messages"][1]["role"], "user")
 
         router = dict(proveedores["openrouter"])
         router["modelo"] = router["modelos"][0]
