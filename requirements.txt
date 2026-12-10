@@ -1,0 +1,5 @@
+# MESA CEO BETTING
+# El proyecto utiliza únicamente bibliotecas de Python estándar.
+# La única dependencia es tzdata, que solo hace falta en Windows
+# para la zona horaria de Lima (en Linux, Mac y GitHub Actions no molesta).
+tzdata
