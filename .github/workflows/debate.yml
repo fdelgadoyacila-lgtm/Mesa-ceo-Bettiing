@@ -1,0 +1,35 @@
+name: Debate de la mesa
+
+# Se lanza a mano: Actions → Debate de la mesa → Run workflow.
+# No apuesta. Analiza entrada/combinada.json y guarda el informe.
+on:
+  workflow_dispatch:
+
+jobs:
+  analizar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Preparar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependencias
+        run: python -m pip install -r requirements.txt
+
+      - name: Analizar la combinada
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: python main.py
+
+      - name: Subir el informe
+        uses: actions/upload-artifact@v4
+        with:
+          name: informe-mesa
+          path: informes/
+          if-no-files-found: error

@@ -1,5 +1,8 @@
 # Mesa-ceo-Bettiing
-Sistema de análisis y optimización de apuestas deportivas.
+
+Sistema de análisis de combinadas deportivas. Lee `entrada/combinada.json`, pasa a los especialistas y al modelador (Monte Carlo) y guarda un informe en `informes/`.
+
+Es una simulación. El programa no apuesta y no mueve dinero.
 
 ## Datos automáticos de ESPN
 
@@ -19,3 +22,141 @@ Fútbol: eng.1, esp.1, ita.1, ger.1, fra.1, ned.1, por.1, tur.1, den.1, gre.1, u
 Tenis: el nombre del jugador se busca en ESPN y se leen los cuadros mensuales de la ATP o la WTA (solo individuales, hasta 12 meses). Un abandono cuenta como partido jugado; un walkover o un bye no. El acierto es que el jugador ganó el partido (`win`, `ML`, `ganador`). Si no hay al menos 10 partidos, la selección queda sin datos.
 
 El nombre tiene que coincidir con el de ESPN (nombre completo, nombre corto, abreviatura de 3 letras o el mismo sin un prefijo de club como FC, SL o AC). Si la primera coincidencia exacta del nombre completo es única, se usa esa y no se sigue buscando. Si varias fichas empatan, no se elige ninguna: conviene el nombre completo (`Benfica`, `Oklahoma City Thunder`) y no una ciudad o un apodo suelto. Esto no coloca apuestas: solo lee resultados para la simulación.
+
+## Cómo ejecutarlo
+
+Desde la carpeta del proyecto:
+
+```bash
+python main.py
+```
+
+En Windows, con el lanzador de Python:
+
+```bat
+py main.py
+```
+
+Hace falta Python 3.11 o superior. La única dependencia es `tzdata` (para la hora de Lima en Windows):
+
+```bash
+python -m pip install -r requirements.txt
+```
+
+Sin claves de IA el análisis de la mesa sigue igual. El debate se omite y el informe lo dice.
+
+## Debate de tres modelos
+
+Con `USAR_DEBATE_IA = True` en `config.py`, después de los especialistas y del modelador tres modelos gratuitos debaten la combinada. Cada uno tiene un rol, también en `config.py` (`ROLES_DEBATE`):
+
+| Modelo | Variable de entorno | Rol | Modelos, en orden |
+| --- | --- | --- | --- |
+| Gemini | `GEMINI_API_KEY` | Especialista de Fútbol | `gemini-flash-latest`, `gemini-2.5-flash`, `gemini-flash-lite-latest` |
+| Groq | `GROQ_API_KEY` | Especialista de Básquet | `openai/gpt-oss-120b`, `openai/gpt-oss-20b` |
+| OpenRouter | `OPENROUTER_API_KEY` | El Escéptico | `nvidia/nemotron-3-ultra-550b-a55b:free`, `google/gemma-4-31b-it:free` |
+
+El de fútbol y el de básquet miran toda la combinada, no solo su deporte. El escéptico busca picks débiles, riesgos y cuotas que no cuadran con los datos. Solo advierte: no veta.
+
+1. Ronda 1: cada modelo propone su combinada, sin ver a los otros.
+2. Ronda 2: ve las propuestas ajenas, argumenta desde su rol y entrega una combinada revisada.
+3. Ronda 3: el Jefe, en código, cuenta los votos de la ronda 2. Se queda con la mayoría. Si no llega a `MIN_FUTBOL` (12) de fútbol o a `MIN_BASQUET` (7) de básquet, completa con los más votados y, si empatan, con el mejor valor del modelador. Si en la entrada hay menos, entran todas y el informe lo dice.
+
+Esa es la **combinada grande**.
+
+La **combinada normal** usa las selecciones de la entrada, de cualquier deporte. Se ordenan por los votos de la ronda 2 y, a igualdad, por el valor del modelador (si no hay valor, por la probabilidad). Se prueban las combinaciones de las 12 más prioritarias (`BUSQUEDA_NORMAL_CANDIDATOS`), se les puede sumar una selección del resto y también se acumula en ese orden, hasta que el producto de las cuotas decimales caiga entre `CUOTA_NORMAL_MIN` (10) y `CUOTA_NORMAL_MAX` (12), inclusive. Entre las que entran, gana la de más votos y mejor valor. Si ninguna entra, se dice y se muestra la más cercana.
+
+Sobre la combinada grande y sobre la normal se vuelve a pasar la mesa, con el Monte Carlo y el veredicto del Jefe. Si la primera pasada ya tenía fichas (del archivo o de ESPN), se reutilizan. El resumen sale en la consola y el acta completa (ronda por modelo, con el modelo que respondió) queda en el informe.
+
+Si falta la clave de un modelo, ese modelo y su rol no entran y se anota. Si hay menos de dos claves, no hay debate y se conserva el análisis de siempre.
+
+Los modelos solo pueden usar los datos que ya calculó el programa. Una respuesta que no es JSON, o un id que no está en la entrada, no se toma como opinión.
+
+Tiempos en `config.py`: `TIMEOUT_DEBATE` (segundos de cada llamada) y `ESPERA_REINTENTO_DEBATE` (pausa antes del único reintento). Si la respuesta es 429 o un 5xx —por ejemplo un 503 de “model is currently experiencing high demand”— se reintenta ese modelo una vez y, si sigue fallando, se prueba el siguiente de `MODELOS_GEMINI`, `MODELOS_GROQ` o `MODELOS_OPENROUTER`. El informe y la consola dicen qué modelo respondió. Si ninguno responde, ese proveedor se salta en esa ronda. Otro error HTTP se reintenta una vez y se salta el proveedor, sin gastar el resto de la lista.
+
+### Probar el debate sin claves
+
+`DEBATE_SIMULADO=1` no llama a los modelos. Devuelve respuestas fijas para recorrer las tres rondas, la combinada grande y la combinada normal. ESPN, si está activo, sigue consultándose en `main.py`.
+
+```bash
+# Linux y macOS
+DEBATE_SIMULADO=1 python main.py
+```
+
+```bat
+set DEBATE_SIMULADO=1
+py main.py
+```
+
+Las pruebas automáticas usan ese modo:
+
+```bash
+python -m unittest tests.test_debate -v
+```
+
+## Claves gratuitas
+
+La clave no se escribe en el código, ni en `config.py`, ni en el informe. Solo vive en una variable de entorno o en un secreto del repositorio.
+
+### Gemini — Google AI Studio
+
+1. Entra en [Google AI Studio](https://aistudio.google.com/apikey) con una cuenta de Google.
+2. Crea una clave de API. El plan gratuito alcanza para la lista de `MODELOS_GEMINI`.
+3. Cópiala. El programa la lee de `GEMINI_API_KEY`.
+
+### Groq
+
+1. Entra en [console.groq.com](https://console.groq.com/keys) y crea una cuenta.
+2. Crea una clave de API.
+3. Cópiala en `GROQ_API_KEY`. El primer modelo es `openai/gpt-oss-120b`; si falla, se prueba `openai/gpt-oss-20b`.
+
+### OpenRouter
+
+1. Entra en [openrouter.ai/keys](https://openrouter.ai/keys) y crea una cuenta.
+2. Crea una clave de API.
+3. Cópiala en `OPENROUTER_API_KEY`.
+4. El primero de la lista es `nvidia/nemotron-3-ultra-550b-a55b:free` (consultado el 2026-12-10 en la [colección gratuita](https://openrouter.ai/collections/free-models)). Si un id deja de existir, cámbialo en `MODELOS_OPENROUTER` por otra variante que termine en `:free`.
+
+## Poner las claves en Windows
+
+En el símbolo del sistema. Cambia el texto por tu clave, sin comillas de más. `setx` la deja guardada para las ventanas nuevas; la ventana actual no la ve.
+
+```bat
+setx GEMINI_API_KEY "pega_aqui_la_clave"
+setx GROQ_API_KEY "pega_aqui_la_clave"
+setx OPENROUTER_API_KEY "pega_aqui_la_clave"
+```
+
+Cierra esa ventana, abre otra y ejecuta `py main.py`.
+
+Para usarla solo en la ventana actual, sin guardarla:
+
+```bat
+set GEMINI_API_KEY=pega_aqui_la_clave
+set GROQ_API_KEY=pega_aqui_la_clave
+set OPENROUTER_API_KEY=pega_aqui_la_clave
+```
+
+En PowerShell, para la sesión actual:
+
+```powershell
+$env:GEMINI_API_KEY = "pega_aqui_la_clave"
+$env:GROQ_API_KEY = "pega_aqui_la_clave"
+$env:OPENROUTER_API_KEY = "pega_aqui_la_clave"
+```
+
+No subas esas claves al repositorio.
+
+## Secretos en GitHub y el workflow
+
+El workflow `.github/workflows/debate.yml` se lanza a mano (Actions → **Debate de la mesa** → Run workflow). Ejecuta `main.py` sobre `entrada/combinada.json` y sube la carpeta `informes/` como artefacto `informe-mesa`.
+
+Para que el debate llame a los modelos, crea tres secretos del repositorio con estos nombres exactos:
+
+1. En el repositorio de GitHub: **Settings → Secrets and variables → Actions**.
+2. **New repository secret**.
+3. Añade, uno por uno:
+   - `GEMINI_API_KEY`
+   - `GROQ_API_KEY`
+   - `OPENROUTER_API_KEY`
+
+El workflow los pasa como variables de entorno. No los imprime. Si un secreto no existe, ese modelo se omite; si faltan dos o más, el análisis de la mesa se guarda igual y el artefacto sigue subiendo.

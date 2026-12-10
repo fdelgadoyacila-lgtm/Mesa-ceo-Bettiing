@@ -3,7 +3,8 @@ import sys
 from datetime import datetime
 
 from config import (ARCHIVO_ENTRADA, ARCHIVO_HISTORIAL, CARPETA_INFORMES, ESPECIALISTAS,
-                    NOMBRE_MESA, STAKE_SIMULADO, USAR_ESPN, ZONA_HORARIA)
+                    NOMBRE_MESA, STAKE_SIMULADO, USAR_DEBATE_IA, USAR_ESPN, ZONA_HORARIA)
+from debate.debate_ia import ejecutar_debate, mostrar_debate
 from especialistas.director import Director
 from fuentes import obtener_datos
 from fuentes.espn import completar_desde_espn
@@ -117,6 +118,8 @@ def guardar_informe(combinada, contexto, datos):
         "datos": datos_para_informe(datos),
         "opiniones": [op.a_dict() for op in contexto["opiniones"]],
     }
+    if contexto.get("debate") is not None:
+        informe["debate"] = contexto["debate"]
     ruta = CARPETA_INFORMES / f"informe_{ahora:%Y%m%d_%H%M%S}.json"
     ruta.write_text(json.dumps(informe, ensure_ascii=False, indent=2), encoding="utf-8")
     return ruta, informe
@@ -131,14 +134,24 @@ def anotar_historial(informe, ruta):
         except json.JSONDecodeError:
             print("historial.json está dañado; no lo toco para no perder datos.")
             return
-    historial.append({
+    fila = {
         "fecha": informe["fecha"],
         "informe": ruta.name,
         "cuota_total": informe["cuota_total"],
         "veredicto": informe["veredicto"],
         "stake_simulado": STAKE_SIMULADO,
         "resultado": None,   # complétalo cuando termine: "ganada" o "perdida"
-    })
+    }
+    debate = informe.get("debate") or {}
+    if debate.get("activo"):
+        grande = debate.get("combinada_grande") or {}
+        normal = debate.get("combinada_normal") or {}
+        fila["veredicto_grande"] = grande.get("veredicto")
+        fila["cuota_grande"] = grande.get("cuota_total")
+        fila["veredicto_normal"] = normal.get("veredicto")
+        fila["cuota_normal"] = normal.get("cuota_total")
+        fila["normal_en_rango"] = normal.get("en_rango")
+    historial.append(fila)
     ARCHIVO_HISTORIAL.write_text(json.dumps(historial, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
@@ -169,8 +182,18 @@ def iniciar_mesa():
     if USAR_ESPN:
         completar_desde_espn(combinada["selecciones"], datos)
     contexto = Director().ejecutar(combinada, datos)
+    if USAR_DEBATE_IA:
+        contexto["debate"] = ejecutar_debate(combinada, contexto)
+    else:
+        contexto["debate"] = {
+            "activo": False,
+            "motivo": "USAR_DEBATE_IA está desactivado.",
+            "omitidos": [],
+            "disponibles": [],
+        }
 
     mostrar_informe(contexto)
+    mostrar_debate(contexto.get("debate"))
     ruta, informe = guardar_informe(combinada, contexto, datos)
     anotar_historial(informe, ruta)
     print(f"\nInforme guardado en {ruta}")

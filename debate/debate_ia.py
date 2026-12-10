@@ -1,0 +1,1255 @@
+"""Debate entre tres modelos y consenso del Jefe, en código.
+
+Solo análisis. No coloca apuestas ni mueve dinero.
+Las claves salen de variables de entorno y no se escriben en el informe.
+"""
+
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+
+import config
+from utilidades import a_numero, deporte_canonico, normalizar
+
+_TOPE_TEXTO = 8000
+_TOPE_MOTIVO = 400
+# Tope duro para no disparar 2^n si alguien sube el valor de config.
+_TOPE_CANDIDATOS = 16
+
+
+def clasificar_deporte(nombre):
+    return deporte_canonico(nombre) or "otro"
+
+
+def _modo_simulado():
+    valor = os.environ.get("DEBATE_SIMULADO", "").strip().lower()
+    return valor in {"1", "true", "si", "sí", "yes", "on"}
+
+
+def _lista_modelos(valor):
+    if isinstance(valor, str):
+        valor = [valor]
+    if not isinstance(valor, (list, tuple)):
+        return []
+    return [modelo.strip() for modelo in valor if isinstance(modelo, str) and modelo.strip()]
+
+
+def _proveedores():
+    return [
+        {
+            "clave": "gemini",
+            "nombre": "Gemini",
+            "base_url": config.URL_GEMINI,
+            "modelos": _lista_modelos(config.MODELOS_GEMINI),
+            "variable_clave": config.CLAVE_ENV_GEMINI,
+            "temperatura": config.TEMPERATURA_DEBATE,
+        },
+        {
+            "clave": "groq",
+            "nombre": "Groq",
+            "base_url": config.URL_GROQ,
+            "modelos": _lista_modelos(config.MODELOS_GROQ),
+            "variable_clave": config.CLAVE_ENV_GROQ,
+            "temperatura": None,  # el modelo de razonamiento usa la suya
+        },
+        {
+            "clave": "openrouter",
+            "nombre": "OpenRouter",
+            "base_url": config.URL_OPENROUTER,
+            "modelos": _lista_modelos(config.MODELOS_OPENROUTER),
+            "variable_clave": config.CLAVE_ENV_OPENROUTER,
+            "temperatura": config.TEMPERATURA_DEBATE,
+        },
+    ]
+
+
+def _rol(clave):
+    rol = config.ROLES_DEBATE.get(clave, {})
+    if isinstance(rol, str):
+        return {"nombre": rol, "enfoque": "Analizas toda la combinada desde ese rol."}
+    if isinstance(rol, dict):
+        return {
+            "nombre": str(rol.get("nombre") or clave),
+            "enfoque": str(rol.get("enfoque") or "Analizas toda la combinada desde ese rol."),
+        }
+    return {"nombre": clave, "enfoque": "Analizas toda la combinada."}
+
+
+def _clave_env(proveedor):
+    return os.environ.get(proveedor["variable_clave"], "").strip()
+
+
+def _ficha(proveedor, motivo=None):
+    rol = _rol(proveedor["clave"])
+    modelos = _lista_modelos(proveedor.get("modelos") or proveedor.get("modelo"))
+    ficha = {
+        "clave": proveedor["clave"],
+        "nombre": proveedor["nombre"],
+        "rol": rol["nombre"],
+        "modelos": modelos,
+        "modelo": modelos[0] if modelos else "",
+    }
+    if motivo:
+        ficha["motivo"] = motivo
+    return ficha
+
+
+def _tapar_secretos(valor):
+    secretos = []
+    for proveedor in _proveedores():
+        clave = _clave_env(proveedor)
+        if len(clave) >= 8:
+            secretos.append(clave)
+
+    def limpiar(dato):
+        if isinstance(dato, str):
+            for secreto in secretos:
+                if secreto in dato:
+                    dato = dato.replace(secreto, "***")
+            return dato
+        if isinstance(dato, list):
+            return [limpiar(item) for item in dato]
+        if isinstance(dato, dict):
+            return {limpiar(k) if isinstance(k, str) else k: limpiar(v) for k, v in dato.items()}
+        return dato
+
+    return limpiar(valor)
+
+
+def _corto(texto, n=_TOPE_MOTIVO):
+    texto = " ".join(str(texto).split())
+    if len(texto) <= n:
+        return texto
+    return texto[:n].rstrip() + "..."
+
+
+def preparar_catalogo(combinada, contexto):
+    """Da un id estable a cada selección y junta la estimación del modelador."""
+    probs = contexto.get("probabilidades") or {}
+    datos = contexto.get("datos") or {}
+    vistos = set()
+    catalogo = []
+
+    for i, sel in enumerate(combinada.get("selecciones") or []):
+        if not isinstance(sel, dict):
+            continue
+        cuota = sel.get("cuota")
+        if not isinstance(cuota, (int, float)) or isinstance(cuota, bool):
+            cuota = a_numero(cuota)
+        ident = str(sel.get("id") or f"s{i + 1}").strip() or f"s{i + 1}"
+        base = ident
+        n = 2
+        while ident in vistos:
+            ident = f"{base}_{n}"
+            n += 1
+        vistos.add(ident)
+
+        prob = probs.get(i)
+        if not isinstance(prob, (int, float)) or isinstance(prob, bool):
+            prob = None
+        valor = (prob * cuota - 1) if prob is not None and isinstance(cuota, (int, float)) else None
+        catalogo.append({
+            "id": ident,
+            "indice": i,
+            "deporte": sel.get("deporte") or "",
+            "deporte_clave": clasificar_deporte(sel.get("deporte")),
+            "evento": sel.get("evento") or "",
+            "fecha": sel.get("fecha") or "",
+            "mercado": sel.get("mercado") or "",
+            "seleccion": sel.get("seleccion") or "",
+            "cuota": float(cuota) if isinstance(cuota, (int, float)) and not isinstance(cuota, bool) else None,
+            "probabilidad_estimada": prob,
+            "valor_modelador": valor,
+            "datos": _datos_prompt(datos.get(i)),
+            "original": sel,
+        })
+    return catalogo
+
+
+def _datos_prompt(datos):
+    if not isinstance(datos, dict) or not datos:
+        return None
+    aciertos = datos.get("aciertos")
+    h2h = datos.get("enfrentamientos")
+    recortado = False
+    if isinstance(aciertos, list) and len(aciertos) > 30:
+        aciertos = aciertos[:30]
+        recortado = True
+    else:
+        aciertos = aciertos if isinstance(aciertos, list) else []
+    return {
+        "fuente": datos.get("fuente") or "",
+        "aciertos": aciertos,
+        "enfrentamientos": h2h if isinstance(h2h, list) else [],
+        "recortado": recortado,
+    }
+
+
+def _opinion_a_dict(op):
+    if isinstance(op, dict):
+        return op
+    convertir = getattr(op, "a_dict", None)
+    if convertir:
+        return convertir()
+    return None
+
+
+def _bloque_datos(catalogo, contexto):
+    selecciones = []
+    for s in catalogo:
+        selecciones.append({
+            "id": s["id"],
+            "deporte": s["deporte"],
+            "partido": s["evento"],
+            "fecha": s["fecha"],
+            "mercado": s["mercado"],
+            "pick": s["seleccion"],
+            "cuota": s["cuota"],
+            "probabilidad_estimada": s["probabilidad_estimada"],
+            "valor_modelador": s["valor_modelador"],
+            "datos_verificados": s["datos"],
+        })
+
+    opiniones = []
+    for op in contexto.get("opiniones") or []:
+        d = _opinion_a_dict(op)
+        if not d:
+            continue
+        opiniones.append({
+            "nombre": d.get("nombre"),
+            "resumen": d.get("resumen"),
+            "notas": d.get("notas") or [],
+            "advertencias": d.get("advertencias") or [],
+            "estimado": bool(d.get("estimado")),
+        })
+
+    monte_carlo = {
+        "simulaciones": config.SIMULACIONES,
+        "cuota_total": contexto.get("cuota_total"),
+        "prob_combinada_estimada": contexto.get("prob_combinada"),
+        "valor_esperado_estimado": contexto.get("valor_esperado"),
+        "veredicto_jefe": contexto.get("veredicto"),
+    }
+    return selecciones, opiniones, monte_carlo
+
+
+def _nota_disponibles(catalogo):
+    n_f = sum(1 for s in catalogo if s["deporte_clave"] == "futbol")
+    n_b = sum(1 for s in catalogo if s["deporte_clave"] == "baloncesto")
+    partes = []
+    if n_f < config.MIN_FUTBOL:
+        partes.append(
+            f"hay {n_f} {_palabra_selecciones(n_f)} de fútbol y el mínimo es {config.MIN_FUTBOL}; "
+            "hay que incluir todas"
+        )
+    if n_b < config.MIN_BASQUET:
+        partes.append(
+            f"hay {n_b} {_palabra_selecciones(n_b)} de básquet y el mínimo es {config.MIN_BASQUET}; "
+            "hay que incluir todas"
+        )
+    if not partes:
+        return ""
+    return "No se alcanza el mínimo: " + "; ".join(partes) + "."
+
+
+def _palabra_selecciones(n):
+    return "selección" if n == 1 else "selecciones"
+
+
+def _mensajes(proveedor, ronda, catalogo, contexto, propia, ajenas):
+    rol = _rol(proveedor["clave"])
+    selecciones, opiniones, monte_carlo = _bloque_datos(catalogo, contexto)
+    nota = _nota_disponibles(catalogo)
+    sistema = (
+        f"Eres {rol['nombre']} en {config.NOMBRE_MESA}, una mesa de análisis deportivo.\n"
+        "Esto es una simulación. No pidas ni coloques apuestas y no hables de dinero real.\n"
+        f"{rol['enfoque']}\n"
+        "Reglas estrictas:\n"
+        "- Usa únicamente los datos del mensaje. No inventes estadísticas, lesiones, "
+        "resultados, fuentes ni cuotas.\n"
+        "- Si un dato no está, di que no está. No lo completes.\n"
+        "- Responde en español.\n"
+        "- Responde solo con un objeto JSON válido, sin markdown y sin texto alrededor.\n"
+        "- La combinada es una lista de id que existen en las selecciones de entrada.\n"
+        f"- Debe incluir al menos {config.MIN_FUTBOL} selecciones de fútbol y "
+        f"{config.MIN_BASQUET} de básquet. Si hay menos en la entrada, incluye todas "
+        "las de ese deporte y explícalo en nota_minimos.\n"
+        "- Analizas toda la combinada, no solo el deporte de tu rol.\n"
+        "- En la ronda 2 argumentas desde tu rol: de acuerdo o en desacuerdo con picks "
+        "concretos. Si tu rol solo advierte, adviertes y aun así entregas la combinada; no vetas.\n"
+        'Esquema: {"combinada":["id"],"razones":{"id":"motivo breve"},'
+        '"nota_minimos":"","argumentos":[{"id":"id","postura":"de_acuerdo","motivo":"..."}]}\n'
+        'postura solo puede ser "de_acuerdo" o "en_desacuerdo". En la ronda 1, argumentos va vacío.'
+    )
+    datos = {
+        "selecciones": selecciones,
+        "opiniones_de_la_mesa": opiniones,
+        "modelador_monte_carlo": monte_carlo,
+        "nota_de_minimos": nota,
+    }
+    if ronda == 1:
+        usuario = (
+            "RONDA 1. Propón tu combinada por tu cuenta, sin ver a los demás.\n"
+            + json.dumps(datos, ensure_ascii=False)
+        )
+    else:
+        usuario = (
+            "RONDA 2. Ya viste las combinadas de los otros. Argumenta desde tu rol "
+            f"({rol['nombre']}) y devuelve tu combinada revisada.\n"
+            "Tu propuesta de la ronda 1 y las de los demás son las únicas opiniones "
+            "de modelos que existen. No inventes lo que no esté escrito.\n"
+            + json.dumps({
+                "datos": datos,
+                "tu_ronda_1": propia,
+                "otras_ronda_1": ajenas,
+            }, ensure_ascii=False)
+        )
+    return [
+        {"role": "system", "content": sistema},
+        {"role": "user", "content": usuario},
+    ]
+
+
+def interpretar_respuesta(texto, ids_validos):
+    """Valida el JSON. Ignora id que no están en la entrada."""
+    obj = _extraer_json(texto)
+    if not isinstance(obj, dict):
+        return None
+    cruda = obj.get("combinada")
+    if not isinstance(cruda, list):
+        return None
+
+    vistos = []
+    ignorados = []
+    for item in cruda:
+        ident = _como_id(item)
+        if not ident:
+            continue
+        if ident in ids_validos:
+            if ident not in vistos:
+                vistos.append(ident)
+        elif ident not in ignorados:
+            ignorados.append(ident)
+
+    razones = {}
+    if isinstance(obj.get("razones"), dict):
+        for k, v in obj["razones"].items():
+            ident = _como_id(k)
+            if ident in ids_validos and isinstance(v, str):
+                razones[ident] = _corto(v)
+
+    argumentos = []
+    ya = set()
+    if isinstance(obj.get("argumentos"), list):
+        for arg in obj["argumentos"]:
+            if not isinstance(arg, dict):
+                continue
+            ident = _como_id(arg.get("id"))
+            if ident not in ids_validos or ident in ya:
+                continue
+            ya.add(ident)
+            postura = _postura(arg.get("postura"))
+            motivo = arg.get("motivo")
+            argumentos.append({
+                "id": ident,
+                "postura": postura,
+                "motivo": _corto(motivo) if isinstance(motivo, str) else "",
+            })
+
+    nota = obj.get("nota_minimos")
+    return {
+        "combinada": vistos,
+        "razones": razones,
+        "argumentos": argumentos,
+        "nota_minimos": _corto(nota, 500) if isinstance(nota, str) else "",
+        "ids_ignorados": ignorados,
+    }
+
+
+def _como_id(item):
+    if isinstance(item, bool) or item is None:
+        return ""
+    if isinstance(item, int):
+        return str(item)
+    if isinstance(item, float):
+        if item == int(item):
+            return str(int(item))
+        return ""
+    return str(item).strip()
+
+
+def _postura(valor):
+    texto = normalizar(valor)
+    if "desac" in texto:
+        return "en_desacuerdo"
+    if "acuerdo" in texto:
+        return "de_acuerdo"
+    return "de_acuerdo" if texto == "" else "de_acuerdo"
+
+
+def _extraer_json(texto):
+    if not isinstance(texto, str):
+        return None
+    limpio = texto.strip()
+    if limpio.startswith("```"):
+        lineas = [ln for ln in limpio.splitlines() if not ln.strip().startswith("```")]
+        limpio = "\n".join(lineas).strip()
+    try:
+        return json.loads(limpio)
+    except json.JSONDecodeError:
+        pass
+    inicio = limpio.find("{")
+    fin = limpio.rfind("}")
+    if inicio >= 0 and fin > inicio:
+        try:
+            return json.loads(limpio[inicio:fin + 1])
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+def texto_de_chat(payload):
+    if not isinstance(payload, dict):
+        return ""
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return ""
+    msg = choices[0].get("message")
+    if not isinstance(msg, dict):
+        return ""
+    contenido = msg.get("content")
+    texto = _texto_contenido(contenido)
+    if texto.strip():
+        return texto
+    for campo in ("reasoning", "reasoning_content"):
+        extra = msg.get(campo)
+        if isinstance(extra, str) and "{" in extra:
+            return extra
+    return ""
+
+
+def _texto_contenido(contenido):
+    if isinstance(contenido, str):
+        return contenido
+    if isinstance(contenido, list):
+        partes = []
+        for p in contenido:
+            if isinstance(p, str):
+                partes.append(p)
+            elif isinstance(p, dict):
+                if isinstance(p.get("text"), str):
+                    partes.append(p["text"])
+                elif isinstance(p.get("content"), str):
+                    partes.append(p["content"])
+        return "\n".join(partes)
+    return ""
+
+
+def transporte_http(proveedor, mensajes):
+    clave = _clave_env(proveedor)
+    url = proveedor["base_url"].rstrip("/") + "/chat/completions"
+    cuerpo = {"model": proveedor.get("modelo") or _lista_modelos(proveedor.get("modelos"))[0], "messages": mensajes}
+    if proveedor["clave"] == "groq":
+        cuerpo["max_completion_tokens"] = config.MAX_TOKENS_DEBATE
+    else:
+        cuerpo["max_tokens"] = config.MAX_TOKENS_DEBATE
+        if proveedor.get("temperatura") is not None:
+            cuerpo["temperature"] = proveedor["temperatura"]
+    data = json.dumps(cuerpo).encode("utf-8")
+    cabeceras = {
+        "Authorization": "Bearer " + clave,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "MesaCEOBetting/1.0",
+    }
+    if proveedor["clave"] == "openrouter":
+        cabeceras["HTTP-Referer"] = "https://github.com/Mesa-ceo-Bettiing"
+        cabeceras["X-Title"] = "Mesa CEO Betting"
+    req = urllib.request.Request(url, data=data, headers=cabeceras, method="POST")
+    with urllib.request.urlopen(req, timeout=config.TIMEOUT_DEBATE) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    return texto_de_chat(payload)
+
+
+def armar_consenso(catalogo, listas):
+    """Ronda 3, en código: mayoría y, si falta, votos y valor del modelador."""
+    por_id = {s["id"]: s for s in catalogo}
+    orden = {s["id"]: i for i, s in enumerate(catalogo)}
+    votantes = []
+    for lista in listas:
+        if not isinstance(lista, list):
+            continue
+        limpia = []
+        for ident in lista:
+            ident = _como_id(ident)
+            if ident in por_id and ident not in limpia:
+                limpia.append(ident)
+        votantes.append(limpia)
+
+    n = len(votantes)
+    if n == 0:
+        return None
+
+    votos = {s["id"]: 0 for s in catalogo}
+    for lista in votantes:
+        for ident in lista:
+            votos[ident] += 1
+
+    por_mayoria = []
+    for s in catalogo:
+        if votos[s["id"]] > n / 2:
+            por_mayoria.append(s["id"])
+
+    elegidos = list(por_mayoria)
+    relleno = []
+
+    def cuantos(deporte):
+        return sum(1 for ident in elegidos if por_id[ident]["deporte_clave"] == deporte)
+
+    def rellenar(deporte, minimo):
+        disponibles = [s for s in catalogo if s["deporte_clave"] == deporte]
+        objetivo = min(minimo, len(disponibles))
+        if cuantos(deporte) >= objetivo:
+            return
+        resto = [s for s in disponibles if s["id"] not in elegidos]
+        resto.sort(key=lambda s: (
+            -votos[s["id"]],
+            -_valor_orden(s),
+            -(s["probabilidad_estimada"] if s["probabilidad_estimada"] is not None else -1e9),
+            s["id"],
+        ))
+        for s in resto:
+            if cuantos(deporte) >= objetivo:
+                break
+            elegidos.append(s["id"])
+            if votos[s["id"]] > 0:
+                motivo = "relleno por votos y, en empate, por valor del modelador"
+            else:
+                motivo = "relleno por valor del modelador"
+            relleno.append({"id": s["id"], "deporte": deporte, "motivo": motivo})
+
+    rellenar("futbol", config.MIN_FUTBOL)
+    rellenar("baloncesto", config.MIN_BASQUET)
+    elegidos.sort(key=lambda ident: orden[ident])
+
+    return {
+        "ids": elegidos,
+        "votos": votos,
+        "votantes": n,
+        "por_mayoria": por_mayoria,
+        "relleno": relleno,
+        "nota_minimos": _nota_disponibles(catalogo),
+    }
+
+
+def _valor_orden(s):
+    if s["valor_modelador"] is not None:
+        return s["valor_modelador"]
+    return -1e9
+
+
+def _en_rango(prod):
+    p = round(prod, 6)
+    return config.CUOTA_NORMAL_MIN <= p <= config.CUOTA_NORMAL_MAX
+
+
+def _distancia(prod):
+    p = round(prod, 6)
+    if p < config.CUOTA_NORMAL_MIN:
+        return config.CUOTA_NORMAL_MIN - p
+    if p > config.CUOTA_NORMAL_MAX:
+        return p - config.CUOTA_NORMAL_MAX
+    return 0.0
+
+
+def armar_combinada_normal(catalogo, votos):
+    """Busca una combinada con cuota entre el mínimo y el máximo.
+
+    Ordena por votos y luego por valor del modelador. Prueba las combinaciones
+    de las más votadas y también el acumulado en ese orden. Si ninguna entra
+    en el rango, se queda con la más cercana.
+    """
+    utiles = [s for s in catalogo if isinstance(s.get("cuota"), (int, float)) and s["cuota"] > 1]
+    if not utiles:
+        return {
+            "en_rango": False,
+            "mensaje": "No hay selecciones del debate para armar la combinada normal.",
+            "cuota_total": None,
+            "distancia": None,
+            "ids": [],
+            "metodo": None,
+            "cuota_min": config.CUOTA_NORMAL_MIN,
+            "cuota_max": config.CUOTA_NORMAL_MAX,
+        }
+
+    ordenados = sorted(utiles, key=lambda s: (
+        -votos.get(s["id"], 0),
+        -_valor_orden(s),
+        -(s["probabilidad_estimada"] if s["probabilidad_estimada"] is not None else -1e9),
+        s["id"],
+    ))
+    posicion = {s["id"]: i for i, s in enumerate(ordenados)}
+    tope = min(len(ordenados), int(config.BUSQUEDA_NORMAL_CANDIDATOS), _TOPE_CANDIDATOS)
+    base = ordenados[:tope]
+    resto = ordenados[tope:]
+
+    mejor_rango = None
+    mejor_cerca = None
+
+    def puntaje(grupo, prod):
+        return (
+            sum(votos.get(s["id"], 0) for s in grupo),
+            sum(_valor_orden(s) for s in grupo),
+            sum(s["probabilidad_estimada"] or 0 for s in grupo),
+            -sum(posicion[s["id"]] for s in grupo),
+            -abs(round(prod, 6) - (config.CUOTA_NORMAL_MIN + config.CUOTA_NORMAL_MAX) / 2),
+        )
+
+    def considerar(grupo, prod, metodo):
+        nonlocal mejor_rango, mejor_cerca
+        if not grupo or prod <= 0:
+            return
+        clave = puntaje(grupo, prod)
+        if _en_rango(prod):
+            if mejor_rango is None or clave > mejor_rango[0]:
+                mejor_rango = (clave, grupo, prod, metodo)
+            return
+        cerca = (-_distancia(prod),) + clave
+        if mejor_cerca is None or cerca > mejor_cerca[0]:
+            mejor_cerca = (cerca, grupo, prod, metodo)
+
+    def producto(grupo):
+        prod = 1.0
+        for s in grupo:
+            prod *= s["cuota"]
+        return prod
+
+    n = len(base)
+    debajo = [(1.0, ())]
+    for mascara in range(1, 1 << n):
+        grupo = [base[b] for b in range(n) if mascara & (1 << b)]
+        prod = producto(grupo)
+        considerar(grupo, prod, "busqueda")
+        if round(prod, 6) < config.CUOTA_NORMAL_MIN:
+            debajo.append((prod, tuple(grupo)))
+
+    for prod, grupo in debajo:
+        for extra in resto:
+            considerar(list(grupo) + [extra], prod * extra["cuota"], "busqueda")
+
+    # Acumulado en orden: se salta la selección que se pasaría del máximo.
+    grupo = []
+    prod = 1.0
+    for s in ordenados:
+        nueva = prod * s["cuota"]
+        if round(nueva, 6) <= config.CUOTA_NORMAL_MAX:
+            grupo.append(s)
+            prod = nueva
+            if _en_rango(prod):
+                break
+    considerar(list(grupo), prod, "acumulado")
+
+    # Prefijo hasta alcanzar el mínimo, aunque se pase.
+    grupo = []
+    prod = 1.0
+    for s in ordenados:
+        grupo.append(s)
+        prod *= s["cuota"]
+        if round(prod, 6) >= config.CUOTA_NORMAL_MIN:
+            break
+    considerar(list(grupo), prod, "prefijo")
+    considerar(list(ordenados), producto(ordenados), "completa")
+
+    if mejor_rango is not None:
+        _, grupo, prod, metodo = mejor_rango
+        en_rango = True
+    else:
+        _, grupo, prod, metodo = mejor_cerca
+        en_rango = False
+
+    grupo = sorted(grupo, key=lambda s: posicion[s["id"]])
+    cuota = round(prod, 4)
+    return {
+        "en_rango": en_rango,
+        "mensaje": _mensaje_rango(en_rango, cuota),
+        "cuota_total": cuota,
+        "distancia": round(_distancia(prod), 4),
+        "ids": [s["id"] for s in grupo],
+        "metodo": metodo,
+        "cuota_min": config.CUOTA_NORMAL_MIN,
+        "cuota_max": config.CUOTA_NORMAL_MAX,
+    }
+
+
+def _mensaje_rango(en_rango, cuota):
+    a = config.CUOTA_NORMAL_MIN
+    b = config.CUOTA_NORMAL_MAX
+    if en_rango:
+        return f"La cuota combinada {cuota:.2f} entra en el rango de {a:g} a {b:g}."
+    return (
+        f"Ninguna combinación entra en el rango de {a:g} a {b:g}. "
+        f"Se muestra la más cercana, con cuota {cuota:.2f}."
+    )
+
+
+def _detalle(catalogo, ids, votos):
+    por_id = {s["id"]: s for s in catalogo}
+    lineas = []
+    for ident in ids:
+        s = por_id.get(ident)
+        if not s:
+            continue
+        lineas.append({
+            "id": s["id"],
+            "deporte": s["deporte"],
+            "partido": s["evento"],
+            "pick": s["seleccion"],
+            "cuota": s["cuota"],
+            "votos": votos.get(s["id"], 0),
+            "valor_modelador": s["valor_modelador"],
+            "probabilidad_estimada": s["probabilidad_estimada"],
+        })
+    return lineas
+
+
+def _copiar_selecciones(catalogo, ids):
+    por_id = {s["id"]: s for s in catalogo}
+    copias = []
+    for ident in ids:
+        s = por_id.get(ident)
+        if not s:
+            continue
+        copia = dict(s["original"])
+        copia["id"] = s["id"]
+        if s["cuota"] is not None:
+            copia["cuota"] = s["cuota"]
+        copias.append(copia)
+    return copias
+
+
+def evaluar_ticket(selecciones, datos_previos=None):
+    """Vuelve a pasar la mesa. El veredicto lo dan el modelador y el jefe.
+
+    Si la primera pasada ya trajo fichas (archivo o ESPN), se reutilizan y no
+    se vuelve a pedir la red.
+    """
+    from especialistas.director import Director
+    from fuentes import obtener_datos
+
+    combinada = {"selecciones": selecciones}
+    datos = obtener_datos(selecciones)
+    if datos_previos:
+        for i, sel in enumerate(selecciones):
+            if i in datos:
+                continue
+            previo = datos_previos.get(sel.get("id"))
+            if isinstance(previo, dict):
+                datos[i] = previo
+    ctx = Director().ejecutar(combinada, datos)
+    return {
+        "selecciones": selecciones,
+        "cuota_total": round(ctx["cuota_total"], 4),
+        "veredicto": ctx["veredicto"],
+        "prob_combinada": ctx.get("prob_combinada"),
+        "valor_esperado": ctx.get("valor_esperado"),
+        "opiniones": [op.a_dict() for op in ctx["opiniones"]],
+    }
+
+
+def ejecutar_debate(combinada, contexto, transporte=None):
+    if not config.USAR_DEBATE_IA:
+        return _inactivo("USAR_DEBATE_IA está desactivado.", [])
+
+    catalogo = preparar_catalogo(combinada, contexto)
+    if not catalogo:
+        return _inactivo("La combinada no tiene selecciones para el debate.", [])
+
+    proveedores = _proveedores()
+    simulado = _modo_simulado()
+    disponibles = []
+    omitidos = []
+    for proveedor in proveedores:
+        if simulado or _clave_env(proveedor):
+            disponibles.append(proveedor)
+        else:
+            omitidos.append(_ficha(
+                proveedor,
+                f"sin variable {proveedor['variable_clave']}",
+            ))
+
+    if not simulado and len(disponibles) < 2:
+        return _inactivo(
+            "Debate omitido: hacen falta al menos 2 modelos con clave. "
+            f"Hay {len(disponibles)}.",
+            omitidos,
+            disponibles=[_ficha(p) for p in disponibles],
+        )
+
+    if transporte is None:
+        transporte = hacer_transporte_simulado(catalogo) if simulado else transporte_http
+
+    ids_validos = {s["id"] for s in catalogo}
+    espera = config.ESPERA_REINTENTO_DEBATE
+    llamadas = [0]
+
+    def pedir(proveedor, mensajes):
+        return _pedir_con_respaldo(proveedor, mensajes, transporte, espera, llamadas)
+
+    ronda1 = _ronda(1, disponibles, catalogo, contexto, {}, ids_validos, pedir)
+    propias = {p["clave"]: _resumen_para_otros(p) for p in ronda1}
+    ronda2 = _ronda(2, disponibles, catalogo, contexto, propias, ids_validos, pedir)
+
+    resultado = {
+        "activo": True,
+        "debate_simulado": simulado,
+        "motivo": "",
+        "min_futbol": config.MIN_FUTBOL,
+        "min_basquet": config.MIN_BASQUET,
+        "disponibles": [_ficha(p) for p in disponibles],
+        "omitidos": omitidos,
+        "rondas": [
+            {"numero": 1, "titulo": "Propuestas independientes", "participantes": ronda1},
+            {"numero": 2, "titulo": "Réplica y combinada revisada", "participantes": ronda2},
+        ],
+        "llamadas": llamadas[0],
+        "consenso": None,
+        "combinada_grande": None,
+        "combinada_normal": None,
+    }
+
+    listas = [p["combinada"] for p in ronda2 if p.get("valido")]
+    consenso = armar_consenso(catalogo, listas)
+    if consenso is None:
+        resultado["motivo"] = "Ningún modelo entregó una combinada válida en la ronda 2."
+        return _tapar_secretos(resultado)
+
+    resultado["consenso"] = consenso
+    datos_previos = _datos_previos(catalogo, contexto)
+    if consenso["ids"]:
+        resultado["combinada_grande"] = _cerrar_ticket(
+            catalogo, consenso["ids"], consenso["votos"], consenso["nota_minimos"], datos_previos,
+        )
+    else:
+        resultado["combinada_grande"] = {
+            "ids": [],
+            "detalle": [],
+            "selecciones": [],
+            "cuota_total": None,
+            "veredicto": None,
+            "nota_minimos": consenso["nota_minimos"],
+        }
+
+    # Cualquier selección de la entrada. Primero las más votadas y las de mejor valor.
+    normal = armar_combinada_normal(catalogo, consenso["votos"])
+    if normal["ids"]:
+        ticket = evaluar_ticket(_copiar_selecciones(catalogo, normal["ids"]), datos_previos)
+        normal.update({
+            "detalle": _detalle(catalogo, normal["ids"], consenso["votos"]),
+            "veredicto": ticket["veredicto"],
+            "prob_combinada": ticket["prob_combinada"],
+            "valor_esperado": ticket["valor_esperado"],
+            "opiniones": ticket["opiniones"],
+            "cuota_total": ticket["cuota_total"],
+        })
+        # El mensaje y el rango usan la cuota que recalcula la mesa.
+        normal["en_rango"] = _en_rango(normal["cuota_total"])
+        normal["mensaje"] = _mensaje_rango(normal["en_rango"], normal["cuota_total"])
+        normal["distancia"] = round(_distancia(normal["cuota_total"]), 4)
+    resultado["combinada_normal"] = normal
+    return _tapar_secretos(resultado)
+
+
+def _datos_previos(catalogo, contexto):
+    datos = contexto.get("datos") or {}
+    salida = {}
+    for s in catalogo:
+        previo = datos.get(s["indice"])
+        if isinstance(previo, dict):
+            salida[s["id"]] = previo
+    return salida
+
+
+def _cerrar_ticket(catalogo, ids, votos, nota, datos_previos=None):
+    ticket = evaluar_ticket(_copiar_selecciones(catalogo, ids), datos_previos)
+    ticket["detalle"] = _detalle(catalogo, ids, votos)
+    ticket["ids"] = list(ids)
+    ticket["nota_minimos"] = nota
+    return ticket
+
+
+def _es_sobrecarga(codigo):
+    """429 o 5xx: el modelo no pudo atender. 503 entra aquí."""
+    return codigo == 429 or codigo >= 500
+
+
+def _pedir_con_respaldo(proveedor, mensajes, transporte, espera, llamadas):
+    """Prueba cada modelo. En 429 o 5xx reintenta una vez y pasa al siguiente."""
+    modelos = _lista_modelos(proveedor.get("modelos") or proveedor.get("modelo"))
+    intentados = []
+    ultimo = "sin modelos configurados" if not modelos else "sin respuesta"
+
+    for modelo in modelos:
+        for intento in (1, 2):
+            llamadas[0] += 1
+            intentados.append(modelo)
+            copia = dict(proveedor)
+            copia["modelo"] = modelo
+            pasar_al_siguiente = False
+            try:
+                texto = transporte(copia, mensajes)
+                if isinstance(texto, str) and texto.strip():
+                    return {
+                        "ok": True,
+                        "texto": texto,
+                        "modelo": modelo,
+                        "intentados": intentados,
+                    }
+                ultimo = "respuesta vacía"
+                pasar_al_siguiente = True
+            except urllib.error.HTTPError as e:
+                try:
+                    e.read()
+                except OSError:
+                    pass
+                ultimo = f"HTTP {e.code}"
+                if _es_sobrecarga(e.code):
+                    pasar_al_siguiente = True
+                elif intento == 1:
+                    time.sleep(espera)
+                    continue
+                else:
+                    return _fallo(ultimo, intentados)
+            except ValueError:
+                ultimo = "respuesta inválida"
+                pasar_al_siguiente = True
+            except (urllib.error.URLError, TimeoutError, OSError):
+                ultimo = "error de red"
+                if intento == 1:
+                    time.sleep(espera)
+                    continue
+                return _fallo(ultimo, intentados)
+
+            if intento == 1 and pasar_al_siguiente:
+                time.sleep(espera)
+                continue
+            break
+
+    return _fallo(ultimo, intentados)
+
+
+def _fallo(error, intentados):
+    return {"ok": False, "error": error, "modelo": None, "intentados": intentados}
+
+
+def _ronda(numero, disponibles, catalogo, contexto, propias, ids_validos, pedir):
+    participantes = []
+    for proveedor in disponibles:
+        propia = propias.get(proveedor["clave"]) if numero == 2 else None
+        ajenas = []
+        if numero == 2:
+            ajenas = [propias[p["clave"]] for p in disponibles if p["clave"] != proveedor["clave"]]
+        mensajes = _mensajes(proveedor, numero, catalogo, contexto, propia, ajenas)
+        respuesta = pedir(proveedor, mensajes)
+        ficha = _ficha(proveedor)
+        ficha["valido"] = False
+        ficha["error"] = None
+        ficha["combinada"] = None
+        ficha["razones"] = {}
+        ficha["argumentos"] = []
+        ficha["nota_minimos"] = ""
+        ficha["ids_ignorados"] = []
+        ficha["texto"] = ""
+        ficha["modelos_intentados"] = list(respuesta.get("intentados") or [])
+        # Solo se atribuye un modelo si esa llamada devolvió texto.
+        ficha["modelo"] = respuesta.get("modelo") if respuesta.get("ok") else None
+        if not respuesta["ok"]:
+            ficha["error"] = respuesta["error"]
+            participantes.append(ficha)
+            continue
+        texto = respuesta["texto"]
+        ficha["texto"] = texto if len(texto) <= _TOPE_TEXTO else texto[:_TOPE_TEXTO] + "..."
+        interpretada = interpretar_respuesta(texto, ids_validos)
+        if interpretada is None:
+            ficha["error"] = "JSON inválido"
+            participantes.append(ficha)
+            continue
+        ficha.update(interpretada)
+        ficha["valido"] = True
+        ficha["modelo"] = respuesta.get("modelo")
+        participantes.append(ficha)
+    return participantes
+
+
+def _resumen_para_otros(participante):
+    """Lo que los demás pueden ver. Si no respondió, no se le inventa texto."""
+    base = {
+        "modelo": participante["nombre"],
+        "rol": participante["rol"],
+    }
+    if not participante.get("valido"):
+        base["respondio"] = False
+        base["nota"] = "No entregó una combinada válida en esta ronda."
+        return base
+    base.update({
+        "respondio": True,
+        "combinada": participante["combinada"],
+        "razones": participante["razones"],
+        "nota_minimos": participante["nota_minimos"],
+        "argumentos": participante["argumentos"],
+    })
+    return base
+
+
+def _inactivo(motivo, omitidos, disponibles=None):
+    return {
+        "activo": False,
+        "debate_simulado": _modo_simulado(),
+        "motivo": motivo,
+        "disponibles": disponibles or [],
+        "omitidos": omitidos,
+        "rondas": [],
+        "consenso": None,
+        "combinada_grande": None,
+        "combinada_normal": None,
+        "llamadas": 0,
+    }
+
+
+def hacer_transporte_simulado(catalogo):
+    """Respuestas fijas para probar el flujo sin red ni claves."""
+    ronda1 = {}
+
+    def transporte(proveedor, mensajes):
+        texto = mensajes[-1]["content"] if mensajes else ""
+        ronda = 2 if "RONDA 2" in texto else 1
+        ids = _proponer_simulado(proveedor["clave"], catalogo, ronda, ronda1)
+        if ronda == 1:
+            ronda1[proveedor["clave"]] = ids
+        return json.dumps(
+            _empaquetar_simulado(proveedor["clave"], ids, catalogo, ronda, ronda1),
+            ensure_ascii=False,
+        )
+
+    return transporte
+
+
+def _proponer_simulado(clave, catalogo, ronda, ronda1):
+    fut = _mejor([s for s in catalogo if s["deporte_clave"] == "futbol"])
+    bas = _mejor([s for s in catalogo if s["deporte_clave"] == "baloncesto"])
+    otros = _mejor([s for s in catalogo if s["deporte_clave"] not in ("futbol", "baloncesto")])
+
+    def tomar(lista, minimo):
+        if len(lista) <= minimo:
+            return list(lista)
+        return list(lista[:minimo])
+
+    if clave == "gemini":
+        ids = [s["id"] for s in fut]
+        ids += [s["id"] for s in tomar(bas, config.MIN_BASQUET)]
+        if otros:
+            ids.append(otros[0]["id"])
+    elif clave == "groq":
+        ids = [s["id"] for s in bas]
+        ids += [s["id"] for s in tomar(fut, config.MIN_FUTBOL)]
+    else:
+        ids = [s["id"] for s in tomar(fut, config.MIN_FUTBOL)]
+        ids += [s["id"] for s in tomar(bas, config.MIN_BASQUET)]
+        for s in otros:
+            if s["valor_modelador"] is not None and s["valor_modelador"] >= 0:
+                ids.append(s["id"])
+
+    ids = _unicos(ids)
+    if ronda == 2 and clave == "gemini":
+        apoyo = {}
+        for otra, lista in ronda1.items():
+            if otra == clave:
+                continue
+            for ident in lista:
+                apoyo[ident] = apoyo.get(ident, 0) + 1
+        por_id = {s["id"]: s for s in catalogo}
+        ids = [
+            ident for ident in ids
+            if por_id[ident]["deporte_clave"] in ("futbol", "baloncesto") or apoyo.get(ident, 0) > 0
+        ]
+    return ids
+
+
+def _empaquetar_simulado(clave, ids, catalogo, ronda, ronda1):
+    rol = _rol(clave)
+    por_id = {s["id"]: s for s in catalogo}
+    razones = {}
+    for ident in ids:
+        deporte = por_id[ident]["deporte_clave"]
+        if rol["nombre"] == "El Escéptico":
+            razones[ident] = "La dejo: los datos de la mesa no muestran un riesgo que la saque."
+        elif deporte == "futbol":
+            razones[ident] = "Fútbol: entra con los datos ya calculados por la mesa."
+        elif deporte == "baloncesto":
+            razones[ident] = "Básquet: entra con los datos ya calculados por la mesa."
+        else:
+            razones[ident] = "Entra con los datos ya calculados por la mesa, sin cifras nuevas."
+
+    argumentos = []
+    if ronda == 2:
+        vistos = set()
+        for otra, lista in ronda1.items():
+            if otra == clave:
+                continue
+            for ident in lista:
+                if ident in vistos or ident not in por_id:
+                    continue
+                vistos.add(ident)
+                if ident in ids:
+                    argumentos.append({
+                        "id": ident,
+                        "postura": "de_acuerdo",
+                        "motivo": f"Coincide con {_rol(otra)['nombre']}.",
+                    })
+                else:
+                    motivo = "No entra en mi combinada revisada."
+                    if rol["nombre"] == "El Escéptico":
+                        motivo = "Riesgo: el dato de la mesa no sostiene este pick. Solo advierto, no veto."
+                    argumentos.append({"id": ident, "postura": "en_desacuerdo", "motivo": motivo})
+
+    return {
+        "combinada": ids,
+        "razones": razones,
+        "nota_minimos": _nota_disponibles(catalogo),
+        "argumentos": argumentos,
+    }
+
+
+def _mejor(lista):
+    return sorted(lista, key=lambda s: (
+        -_valor_orden(s),
+        -(s["probabilidad_estimada"] if s["probabilidad_estimada"] is not None else -1e9),
+        s["id"],
+    ))
+
+
+def _unicos(ids):
+    vistos = []
+    for ident in ids:
+        if ident not in vistos:
+            vistos.append(ident)
+    return vistos
+
+
+def mostrar_debate(debate):
+    if not debate:
+        return
+    print("\n========== DEBATE DE LA MESA ==========")
+    if debate.get("debate_simulado"):
+        print("Debate simulado (DEBATE_SIMULADO=1): respuestas de prueba, sin red.")
+    if not debate.get("activo"):
+        print(debate.get("motivo") or "Debate omitido.")
+        _imprimir_participantes(debate)
+        print("Se mantiene el análisis de la mesa, sin combinada del debate.")
+        return
+
+    _imprimir_participantes(debate)
+    for ronda in debate.get("rondas") or []:
+        print(f"\n--- Ronda {ronda['numero']}: {ronda['titulo']} ---")
+        for p in ronda.get("participantes") or []:
+            _imprimir_participante(p)
+
+    consenso = debate.get("consenso")
+    print("\n--- Ronda 3: consenso del Jefe (en código) ---")
+    if not consenso:
+        print(debate.get("motivo") or "No hubo consenso.")
+        return
+
+    votos = consenso.get("votos") or {}
+    if votos:
+        texto = ", ".join(f"{ident}={votos[ident]}" for ident in votos)
+        print(f"Votos: {texto}")
+    print(f"Mayoría: {', '.join(consenso.get('por_mayoria') or []) or 'ninguna'}")
+    if consenso.get("relleno"):
+        for item in consenso["relleno"]:
+            print(f"Relleno {item['id']} ({item['deporte']}): {item['motivo']}")
+    if consenso.get("nota_minimos"):
+        print(consenso["nota_minimos"])
+
+    grande = debate.get("combinada_grande") or {}
+    print("\n========== COMBINADA GRANDE (consenso del debate) ==========")
+    print(f"Mínimos pedidos: {debate.get('min_futbol')} de fútbol y {debate.get('min_basquet')} de básquet.")
+    _imprimir_boleto(grande)
+
+    normal = debate.get("combinada_normal") or {}
+    print("\n========== COMBINADA NORMAL ==========")
+    if normal.get("mensaje"):
+        print(normal["mensaje"])
+    else:
+        print("No se armó la combinada normal.")
+    _imprimir_boleto(normal)
+    print("Esto es una simulación. No es una apuesta real.")
+
+
+def _imprimir_participantes(debate):
+    print("Participan:")
+    disponibles = debate.get("disponibles") or []
+    if not disponibles:
+        print("  - ninguno")
+    for p in disponibles:
+        modelos = ", ".join(p.get("modelos") or [p.get("modelo") or ""])
+        print(f"  - {p['nombre']} — {p['rol']} ({modelos})")
+    omitidos = debate.get("omitidos") or []
+    if omitidos:
+        print("No participan:")
+        for p in omitidos:
+            print(f"  - {p['nombre']} — {p['rol']}: {p.get('motivo', 'omitido')}")
+
+
+def _imprimir_participante(p):
+    print(f"\n{p['nombre']} ({p['rol']}):")
+    intentados = p.get("modelos_intentados") or []
+    if p.get("valido"):
+        print(f"  Respondió: {p.get('modelo')}.")
+        if len(intentados) > 1:
+            print("  Intentos:", ", ".join(intentados))
+    elif p.get("modelo"):
+        print(f"  {p['modelo']} contestó, pero no se usa ({p.get('error') or 'JSON inválido'}).")
+    else:
+        print(f"  No respondió en esta ronda ({p.get('error') or 'sin respuesta'}).")
+        if intentados:
+            print("  Se probó:", ", ".join(intentados))
+        return
+    if not p.get("valido"):
+        return
+    ids = p.get("combinada") or []
+    print("  Combinada:", ", ".join(ids) if ids else "(vacía)")
+    for ident in ids:
+        razon = (p.get("razones") or {}).get(ident)
+        if razon:
+            print(f"  - {ident}: {razon}")
+    if p.get("nota_minimos"):
+        print("  Nota de mínimos:", p["nota_minimos"])
+    if p.get("ids_ignorados"):
+        print("  Ids ignorados (no están en la entrada):", ", ".join(p["ids_ignorados"]))
+    for arg in p.get("argumentos") or []:
+        postura = "De acuerdo" if arg.get("postura") == "de_acuerdo" else "En desacuerdo"
+        print(f"  {postura} con {arg.get('id')}: {arg.get('motivo')}")
+
+
+def _imprimir_boleto(boleto):
+    detalle = boleto.get("detalle") or []
+    if not detalle:
+        print("Sin selecciones.")
+        return
+    for n, s in enumerate(detalle, 1):
+        valor = s.get("valor_modelador")
+        valor_txt = f"{valor:+.2%}" if isinstance(valor, (int, float)) else "sin dato"
+        print(
+            f"{n}. [{s['id']}] {s['deporte']} — {s['partido']} — {s['pick']} "
+            f"@ {s['cuota']:.2f}  votos {s.get('votos', 0)}  valor {valor_txt}"
+        )
+    if boleto.get("cuota_total") is not None:
+        print(f"Cuota combinada: {boleto['cuota_total']:.2f}")
+    if boleto.get("veredicto"):
+        print(f"Veredicto del Jefe: {boleto['veredicto']}")
+    if boleto.get("prob_combinada") is not None:
+        print(f"Probabilidad estimada: {boleto['prob_combinada']:.2%}")
+    if boleto.get("valor_esperado") is not None:
+        print(f"Valor esperado estimado: {boleto['valor_esperado']:+.2%}")

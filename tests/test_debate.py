@@ -1,0 +1,564 @@
+"""Pruebas del debate sin red y sin claves reales."""
+
+import io
+import json
+import os
+import subprocess
+import sys
+import unittest
+import urllib.error
+from pathlib import Path
+
+RAIZ = Path(__file__).resolve().parents[1]
+if str(RAIZ) not in sys.path:
+    sys.path.insert(0, str(RAIZ))
+
+import config
+from debate.debate_ia import (
+    _mensajes,
+    _proveedores,
+    armar_combinada_normal,
+    armar_consenso,
+    clasificar_deporte,
+    ejecutar_debate,
+    interpretar_respuesta,
+    preparar_catalogo,
+)
+from especialistas.base import Opinion
+
+CLAVES = (
+    "GEMINI_API_KEY",
+    "GROQ_API_KEY",
+    "OPENROUTER_API_KEY",
+)
+SECRETO_GEMINI = "gk-gemini-SECRET-xyz"
+SECRETO_GROQ = "gk-groq-SECRET-xyz"
+
+
+def combinada_ejemplo():
+    return {"selecciones": [
+        {
+            "deporte": "Fútbol",
+            "evento": "Equipo A vs Equipo B",
+            "fecha": "2026-12-12 20:00",
+            "mercado": "1X2",
+            "seleccion": "Equipo A",
+            "cuota": 1.85,
+        },
+        {
+            "deporte": "Tenis",
+            "evento": "Jugador C vs Jugador D",
+            "fecha": "2026-12-13",
+            "mercado": "Ganador del partido",
+            "seleccion": "Jugador C",
+            "cuota": 1.60,
+        },
+    ]}
+
+
+def contexto_de(combinada, probs=None):
+    cuota = 1.0
+    for s in combinada["selecciones"]:
+        cuota *= s["cuota"]
+    return {
+        "datos": {},
+        "probabilidades": probs or {},
+        "opiniones": [Opinion("jefe", "Jefe de mesa", resumen="Veredicto de prueba.")],
+        "cuota_total": cuota,
+        "prob_combinada": None,
+        "valor_esperado": None,
+        "veredicto": "SIN DATOS SUFICIENTES",
+    }
+
+
+def item(ident, cuota, votos_deporte="futbol", valor=0.0, prob=0.5):
+    return {
+        "id": ident,
+        "cuota": cuota,
+        "deporte_clave": votos_deporte,
+        "valor_modelador": valor,
+        "probabilidad_estimada": prob,
+        "deporte": votos_deporte,
+        "evento": ident,
+        "seleccion": ident,
+        "original": {
+            "deporte": votos_deporte,
+            "evento": ident,
+            "fecha": "2026-12-20",
+            "mercado": "Ganador",
+            "seleccion": ident,
+            "cuota": cuota,
+        },
+    }
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self._env = {}
+        for clave in CLAVES + ("DEBATE_SIMULADO",):
+            self._env[clave] = os.environ.get(clave)
+            os.environ.pop(clave, None)
+        nombres = (
+            "MIN_FUTBOL", "MIN_BASQUET", "ESPERA_REINTENTO_DEBATE",
+            "CUOTA_NORMAL_MIN", "CUOTA_NORMAL_MAX", "USAR_DEBATE_IA",
+            "BUSQUEDA_NORMAL_CANDIDATOS",
+        )
+        self._cfg = {nombre: getattr(config, nombre) for nombre in nombres}
+        config.ESPERA_REINTENTO_DEBATE = 0
+
+    def tearDown(self):
+        for clave, valor in self._env.items():
+            if valor is None:
+                os.environ.pop(clave, None)
+            else:
+                os.environ[clave] = valor
+        for nombre, valor in self._cfg.items():
+            setattr(config, nombre, valor)
+
+
+class TestConfig(Base):
+    def test_valores_de_config(self):
+        self.assertTrue(self._cfg["USAR_DEBATE_IA"])
+        self.assertEqual(self._cfg["MIN_FUTBOL"], 12)
+        self.assertEqual(self._cfg["MIN_BASQUET"], 7)
+        self.assertEqual(self._cfg["CUOTA_NORMAL_MIN"], 10)
+        self.assertEqual(self._cfg["CUOTA_NORMAL_MAX"], 12)
+        self.assertEqual(config.MODELOS_GEMINI, [
+            "gemini-flash-latest", "gemini-2.5-flash", "gemini-flash-lite-latest",
+        ])
+        self.assertEqual(config.MODELOS_GROQ[0], "openai/gpt-oss-120b")
+        self.assertTrue(config.MODELOS_GROQ)
+        self.assertTrue(all(m.endswith(":free") for m in config.MODELOS_OPENROUTER))
+        self.assertEqual(config.ROLES_DEBATE["gemini"]["nombre"], "Especialista de Fútbol")
+        self.assertEqual(config.ROLES_DEBATE["groq"]["nombre"], "Especialista de Básquet")
+        self.assertEqual(config.ROLES_DEBATE["openrouter"]["nombre"], "El Escéptico")
+        self.assertEqual(config.CLAVE_ENV_GEMINI, "GEMINI_API_KEY")
+        self.assertEqual(config.CLAVE_ENV_GROQ, "GROQ_API_KEY")
+        self.assertEqual(config.CLAVE_ENV_OPENROUTER, "OPENROUTER_API_KEY")
+
+    def test_clasificar_deporte(self):
+        self.assertEqual(clasificar_deporte("Fútbol"), "futbol")
+        self.assertEqual(clasificar_deporte("Básquet"), "baloncesto")
+        self.assertEqual(clasificar_deporte("Baloncesto"), "baloncesto")
+        self.assertEqual(clasificar_deporte("Tenis"), "tenis")
+
+
+class TestInterpretar(Base):
+    def test_ignora_ids_ajenos_y_markdown(self):
+        texto = """```json
+        {"combinada": ["s1", "no-existe", "s1"],
+         "razones": {"s1": "dato de la mesa", "no-existe": "invento"},
+         "nota_minimos": "todo lo que hay",
+         "argumentos": [
+            {"id": "no-existe", "postura": "en_desacuerdo", "motivo": "fuera"},
+            {"id": "s1", "postura": "de acuerdo", "motivo": "entra"}
+         ]}
+        ```"""
+        datos = interpretar_respuesta(texto, {"s1", "s2"})
+        self.assertEqual(datos["combinada"], ["s1"])
+        self.assertEqual(datos["ids_ignorados"], ["no-existe"])
+        self.assertEqual(list(datos["razones"]), ["s1"])
+        self.assertEqual(datos["argumentos"], [{
+            "id": "s1", "postura": "de_acuerdo", "motivo": "entra",
+        }])
+
+    def test_json_invalido(self):
+        self.assertIsNone(interpretar_respuesta("no es json", {"s1"}))
+
+    def test_la_instruccion_pide_datos_reales_y_el_rol(self):
+        combinada = combinada_ejemplo()
+        catalogo = preparar_catalogo(combinada, contexto_de(combinada))
+        mensajes = _mensajes(_proveedores()[0], 1, catalogo, contexto_de(combinada), None, [])
+        sistema = mensajes[0]["content"]
+        self.assertIn("Especialista de Fútbol", sistema)
+        self.assertIn("No inventes", sistema)
+        self.assertIn("español", sistema)
+        self.assertIn("RONDA 1", mensajes[1]["content"])
+        self.assertNotIn("RONDA 2", mensajes[1]["content"])
+        self.assertNotIn(SECRETO_GEMINI, sistema)
+
+
+class TestConsenso(Base):
+    def _catalogo(self):
+        return [
+            item("f1", 1.8, "futbol", 0.10),
+            item("f2", 1.9, "futbol", 0.50),
+            item("f3", 1.7, "futbol", 0.20),
+            item("b1", 1.6, "baloncesto", 0.40),
+            item("b2", 1.5, "baloncesto", 0.05),
+            item("t1", 1.4, "tenis", 0.90),
+        ]
+
+    def test_mayoria_y_relleno_por_voto_y_valor(self):
+        config.MIN_FUTBOL = 2
+        config.MIN_BASQUET = 1
+        consenso = armar_consenso(self._catalogo(), [["f1", "t1"], ["f1", "f3"], ["f1"]])
+        self.assertEqual(consenso["votantes"], 3)
+        self.assertEqual(consenso["por_mayoria"], ["f1"])
+        self.assertEqual(consenso["ids"], ["f1", "f3", "b1"])
+        self.assertNotIn("t1", consenso["ids"])
+        self.assertNotIn("f2", consenso["ids"])
+
+    def test_sin_votos_rellena_por_valor(self):
+        config.MIN_FUTBOL = 2
+        config.MIN_BASQUET = 1
+        consenso = armar_consenso(self._catalogo(), [[], [], []])
+        self.assertEqual(consenso["ids"], ["f2", "f3", "b1"])
+
+    def test_sin_respuestas_no_hay_consenso(self):
+        self.assertIsNone(armar_consenso(self._catalogo(), []))
+
+    def test_id_desconocido_no_entra(self):
+        config.MIN_FUTBOL = 1
+        config.MIN_BASQUET = 0
+        consenso = armar_consenso(self._catalogo(), [["f1", "inventado"], ["f1"], ["f1"]])
+        self.assertIn("f1", consenso["ids"])
+        self.assertNotIn("inventado", consenso["ids"])
+
+
+class TestCombinadaNormal(Base):
+    def test_prefiere_la_mas_votada_dentro_del_rango(self):
+        catalogo = [item("a", 5.0, valor=0.0), item("b", 2.2, valor=0.0), item("c", 5.0, valor=0.0)]
+        normal = armar_combinada_normal(catalogo, {"a": 1, "b": 5, "c": 5})
+        self.assertTrue(normal["en_rango"])
+        self.assertEqual(normal["ids"], ["b", "c"])
+        self.assertAlmostEqual(normal["cuota_total"], 11.0, places=2)
+        self.assertIn("entra en el rango", normal["mensaje"])
+
+    def test_limites_inclusivos(self):
+        justa = armar_combinada_normal([item("a", 10.0)], {"a": 1})
+        techo = armar_combinada_normal([item("a", 12.0)], {"a": 1})
+        fuera = armar_combinada_normal([item("a", 12.01)], {"a": 1})
+        self.assertTrue(justa["en_rango"])
+        self.assertTrue(techo["en_rango"])
+        self.assertFalse(fuera["en_rango"])
+        self.assertIn("Ninguna combinación entra en el rango", fuera["mensaje"])
+
+    def test_si_no_entra_muestra_la_mas_cercana(self):
+        catalogo = [item("a", 6.0, valor=0.1), item("b", 6.0, valor=0.1)]
+        normal = armar_combinada_normal(catalogo, {"a": 5, "b": 4})
+        self.assertFalse(normal["en_rango"])
+        self.assertEqual(normal["ids"], ["a"])
+        self.assertAlmostEqual(normal["distancia"], 4.0, places=2)
+        self.assertIn("más cercana", normal["mensaje"])
+
+    def test_empate_de_votos_se_decide_por_valor(self):
+        catalogo = [item("a", 5.0, valor=0.01), item("b", 2.2, valor=0.2), item("c", 5.0, valor=0.5)]
+        # a*b = 11 votos 4 valor 0.21; b*c = 11 votos 4 valor 0.70
+        normal = armar_combinada_normal(catalogo, {"a": 2, "b": 2, "c": 2})
+        self.assertTrue(normal["en_rango"])
+        self.assertEqual(set(normal["ids"]), {"b", "c"})
+
+    def test_anade_una_seleccion_de_fuera_del_tope(self):
+        config.BUSQUEDA_NORMAL_CANDIDATOS = 2
+        catalogo = [item("s1", 2.0), item("s2", 2.0), item("s3", 3.0)]
+        normal = armar_combinada_normal(catalogo, {"s1": 10, "s2": 9, "s3": 1})
+        self.assertTrue(normal["en_rango"])
+        self.assertEqual(normal["ids"], ["s1", "s2", "s3"])
+        self.assertAlmostEqual(normal["cuota_total"], 12.0, places=2)
+
+
+class TestDebateFlujo(Base):
+    def test_sin_claves_omite_y_anota_los_roles(self):
+        combinada = combinada_ejemplo()
+        resultado = ejecutar_debate(combinada, contexto_de(combinada))
+        self.assertFalse(resultado["activo"])
+        self.assertIn("al menos 2", resultado["motivo"])
+        roles = {item["rol"] for item in resultado["omitidos"]}
+        self.assertEqual(roles, {
+            "Especialista de Fútbol", "Especialista de Básquet", "El Escéptico",
+        })
+        self.assertIsNone(resultado["combinada_normal"])
+        self.assertEqual(resultado["llamadas"], 0)
+
+    def test_una_sola_clave_no_abre_el_debate(self):
+        os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI
+        combinada = combinada_ejemplo()
+        resultado = ejecutar_debate(combinada, contexto_de(combinada))
+        self.assertFalse(resultado["activo"])
+        self.assertEqual(resultado["disponibles"][0]["rol"], "Especialista de Fútbol")
+        omitidos = {item["rol"] for item in resultado["omitidos"]}
+        self.assertEqual(omitidos, {"Especialista de Básquet", "El Escéptico"})
+        self.assertNotIn(SECRETO_GEMINI, json.dumps(resultado))
+
+    def test_simulado_en_la_combinada_de_ejemplo(self):
+        os.environ["DEBATE_SIMULADO"] = "1"
+        combinada = combinada_ejemplo()
+        resultado = ejecutar_debate(combinada, contexto_de(combinada))
+        self.assertTrue(resultado["activo"])
+        self.assertTrue(resultado["debate_simulado"])
+        self.assertEqual(resultado["llamadas"], 6)
+        self.assertEqual([p["rol"] for p in resultado["disponibles"]], [
+            "Especialista de Fútbol", "Especialista de Básquet", "El Escéptico",
+        ])
+        r1 = {p["clave"]: p for p in resultado["rondas"][0]["participantes"]}
+        r2 = {p["clave"]: p for p in resultado["rondas"][1]["participantes"]}
+        self.assertEqual(r1["gemini"]["modelo"], "gemini-flash-latest")
+        self.assertEqual(r1["gemini"]["modelos_intentados"], ["gemini-flash-latest"])
+        self.assertEqual(r1["gemini"]["combinada"], ["s1", "s2"])
+        self.assertEqual(r2["gemini"]["combinada"], ["s1"])
+        self.assertEqual(r2["groq"]["combinada"], ["s1"])
+        self.assertEqual(r2["openrouter"]["combinada"], ["s1"])
+        desacuerdos = [
+            a for a in r2["openrouter"]["argumentos"]
+            if a["id"] == "s2" and a["postura"] == "en_desacuerdo"
+        ]
+        self.assertTrue(desacuerdos)
+        self.assertIn("no veto", desacuerdos[0]["motivo"])
+        self.assertEqual(resultado["consenso"]["ids"], ["s1"])
+        self.assertIn("12", resultado["consenso"]["nota_minimos"])
+        self.assertIn("básquet", resultado["consenso"]["nota_minimos"])
+        self.assertFalse(resultado["combinada_normal"]["en_rango"])
+        self.assertIn("Ninguna combinación entra en el rango", resultado["combinada_normal"]["mensaje"])
+        self.assertEqual(resultado["combinada_normal"]["ids"], ["s1", "s2"])
+        self.assertEqual(resultado["combinada_grande"]["veredicto"], "SIN DATOS SUFICIENTES")
+        self.assertEqual(resultado["combinada_normal"]["veredicto"], "SIN DATOS SUFICIENTES")
+        self.assertAlmostEqual(resultado["combinada_normal"]["cuota_total"], 2.96, places=2)
+
+    def test_simulado_puede_caer_en_el_rango(self):
+        os.environ["DEBATE_SIMULADO"] = "1"
+        combinada = {"selecciones": [
+            {"deporte": "Fútbol", "evento": "A vs B", "fecha": "2026-12-20",
+             "mercado": "1X2", "seleccion": "A", "cuota": 2.0},
+            {"deporte": "Fútbol", "evento": "C vs D", "fecha": "2026-12-20",
+             "mercado": "1X2", "seleccion": "C", "cuota": 2.2},
+            {"deporte": "Baloncesto", "evento": "E vs F", "fecha": "2026-12-20",
+             "mercado": "Ganador", "seleccion": "E", "cuota": 1.5},
+            {"deporte": "Baloncesto", "evento": "G vs H", "fecha": "2026-12-20",
+             "mercado": "Ganador", "seleccion": "G", "cuota": 1.6},
+        ]}
+        resultado = ejecutar_debate(combinada, contexto_de(combinada))
+        self.assertTrue(resultado["combinada_normal"]["en_rango"])
+        self.assertAlmostEqual(resultado["combinada_normal"]["cuota_total"], 10.56, places=2)
+        self.assertIn("entra en el rango", resultado["combinada_normal"]["mensaje"])
+        self.assertTrue(resultado["combinada_grande"]["veredicto"])
+
+    def test_json_invalido_no_se_atribuye_ni_se_reenvia(self):
+        os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI
+        os.environ["GROQ_API_KEY"] = SECRETO_GROQ
+        vistos = []
+
+        def transporte(proveedor, mensajes):
+            vistos.append(mensajes[-1]["content"])
+            if proveedor["clave"] == "gemini":
+                return "esto no es json"
+            return json.dumps({
+                "combinada": ["s1"],
+                "razones": {"s1": "dato de la mesa"},
+                "nota_minimos": "",
+                "argumentos": [],
+            })
+
+        combinada = combinada_ejemplo()
+        resultado = ejecutar_debate(combinada, contexto_de(combinada), transporte=transporte)
+        gemini = resultado["rondas"][0]["participantes"][0]
+        self.assertEqual(gemini["clave"], "gemini")
+        self.assertFalse(gemini["valido"])
+        self.assertIsNone(gemini["combinada"])
+        self.assertEqual(gemini["error"], "JSON inválido")
+        reenvios = [texto for texto in vistos if "RONDA 2" in texto]
+        self.assertTrue(reenvios)
+        for texto in reenvios:
+            self.assertNotIn("esto no es json", texto)
+        self.assertEqual(resultado["consenso"]["ids"], ["s1"])
+        self.assertIn("El Escéptico", {p["rol"] for p in resultado["omitidos"]})
+
+    def test_reintenta_una_vez_y_no_guarda_la_clave(self):
+        os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI
+        os.environ["GROQ_API_KEY"] = SECRETO_GROQ
+        intentos = {}
+
+        def transporte(proveedor, mensajes):
+            intentos[proveedor["clave"]] = intentos.get(proveedor["clave"], 0) + 1
+            if intentos[proveedor["clave"]] == 1:
+                raise urllib.error.HTTPError(
+                    "https://example.test/chat/completions",
+                    429, "Too Many Requests", {}, io.BytesIO(b""),
+                )
+            clave = os.environ[proveedor["variable_clave"]]
+            return json.dumps({
+                "combinada": ["s1"],
+                "razones": {"s1": "clave " + clave},
+                "nota_minimos": "",
+                "argumentos": [],
+            })
+
+        combinada = combinada_ejemplo()
+        resultado = ejecutar_debate(combinada, contexto_de(combinada), transporte=transporte)
+        gemini = resultado["rondas"][0]["participantes"][0]
+        groq = resultado["rondas"][0]["participantes"][1]
+        self.assertTrue(gemini["valido"])
+        self.assertTrue(groq["valido"])
+        self.assertEqual(gemini["modelo"], "gemini-flash-latest")
+        self.assertEqual(gemini["modelos_intentados"], ["gemini-flash-latest", "gemini-flash-latest"])
+        self.assertEqual(groq["modelo"], config.MODELOS_GROQ[0])
+        self.assertEqual(resultado["llamadas"], 6)
+        volcado = json.dumps(resultado, ensure_ascii=False)
+        self.assertNotIn(SECRETO_GEMINI, volcado)
+        self.assertNotIn(SECRETO_GROQ, volcado)
+        self.assertNotIn("Bearer", volcado)
+        self.assertIn("***", volcado)
+
+    def test_dos_fallos_omiten_la_ronda(self):
+        os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI
+        os.environ["GROQ_API_KEY"] = SECRETO_GROQ
+
+        def transporte(proveedor, mensajes):
+            raise urllib.error.HTTPError(
+                "https://example.test/chat/completions", 429, "Too Many Requests", {}, io.BytesIO(b""),
+            )
+
+        combinada = combinada_ejemplo()
+        resultado = ejecutar_debate(combinada, contexto_de(combinada), transporte=transporte)
+        self.assertTrue(resultado["activo"])
+        por_clave = {"gemini": config.MODELOS_GEMINI, "groq": config.MODELOS_GROQ}
+        self.assertEqual(resultado["llamadas"], sum(len(m) for m in por_clave.values()) * 2 * 2)
+        self.assertIsNone(resultado["consenso"])
+        for ronda in resultado["rondas"]:
+            for p in ronda["participantes"]:
+                self.assertFalse(p["valido"])
+                self.assertIsNone(p["combinada"])
+                self.assertIsNone(p["modelo"])
+                self.assertEqual(p["error"], "HTTP 429")
+                self.assertEqual(p["texto"], "")
+                self.assertEqual(p["modelos_intentados"], [m for m in por_clave[p["clave"]] for _ in range(2)])
+
+    def test_503_prueba_el_siguiente_modelo(self):
+        os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI
+        os.environ["GROQ_API_KEY"] = SECRETO_GROQ
+        vistos = []
+
+        def transporte(proveedor, mensajes):
+            vistos.append((proveedor["clave"], proveedor["modelo"]))
+            if proveedor["clave"] == "gemini" and proveedor["modelo"] == "gemini-flash-latest":
+                raise urllib.error.HTTPError(
+                    "https://example.test/chat/completions",
+                    503, "model is currently experiencing high demand", {}, io.BytesIO(b""),
+                )
+            return json.dumps({
+                "combinada": ["s1"],
+                "razones": {"s1": "dato de la mesa"},
+                "nota_minimos": "",
+                "argumentos": [],
+            })
+
+        resultado = ejecutar_debate(combinada_ejemplo(), contexto_de(combinada_ejemplo()), transporte=transporte)
+        gemini = resultado["rondas"][0]["participantes"][0]
+        self.assertTrue(gemini["valido"])
+        self.assertEqual(gemini["modelo"], "gemini-2.5-flash")
+        self.assertEqual(gemini["modelos_intentados"], [
+            "gemini-flash-latest", "gemini-flash-latest", "gemini-2.5-flash",
+        ])
+        self.assertNotIn("gemini-flash-lite-latest", gemini["modelos_intentados"])
+        self.assertEqual(
+            [modelo for clave, modelo in vistos if clave == "gemini"][:3],
+            ["gemini-flash-latest", "gemini-flash-latest", "gemini-2.5-flash"],
+        )
+        groq = resultado["rondas"][0]["participantes"][1]
+        self.assertEqual(groq["modelo"], config.MODELOS_GROQ[0])
+        self.assertEqual(groq["modelos_intentados"], [config.MODELOS_GROQ[0]])
+
+    def test_401_no_cambia_de_modelo(self):
+        os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI
+        os.environ["GROQ_API_KEY"] = SECRETO_GROQ
+
+        def transporte(proveedor, mensajes):
+            raise urllib.error.HTTPError(
+                "https://example.test/chat/completions", 401, "Unauthorized", {}, io.BytesIO(b""),
+            )
+
+        resultado = ejecutar_debate(combinada_ejemplo(), contexto_de(combinada_ejemplo()), transporte=transporte)
+        self.assertEqual(resultado["llamadas"], 8)
+        gemini = resultado["rondas"][0]["participantes"][0]
+        self.assertIsNone(gemini["modelo"])
+        self.assertEqual(gemini["error"], "HTTP 401")
+        self.assertEqual(gemini["modelos_intentados"], ["gemini-flash-latest", "gemini-flash-latest"])
+
+    def test_interruptor_apagado(self):
+        config.USAR_DEBATE_IA = False
+        os.environ["DEBATE_SIMULADO"] = "1"
+        resultado = ejecutar_debate(combinada_ejemplo(), contexto_de(combinada_ejemplo()))
+        self.assertFalse(resultado["activo"])
+        self.assertIn("USAR_DEBATE_IA", resultado["motivo"])
+
+
+class TestMain(Base):
+    def setUp(self):
+        super().setUp()
+        self.informes = RAIZ / "informes"
+        self.historial = RAIZ / "datos" / "historial.json"
+        if self.informes.exists():
+            self._antes = {p.name for p in self.informes.glob("informe_*.json")}
+        else:
+            self._antes = set()
+        if self.historial.exists():
+            self._historial = self.historial.read_text(encoding="utf-8")
+        else:
+            self._historial = None
+
+    def tearDown(self):
+        if self.informes.exists():
+            for ruta in self.informes.glob("informe_*.json"):
+                if ruta.name not in self._antes:
+                    ruta.unlink()
+        if self._historial is None:
+            if self.historial.exists():
+                self.historial.unlink()
+        else:
+            self.historial.write_text(self._historial, encoding="utf-8")
+        super().tearDown()
+
+    def _ejecutar(self, extra):
+        env = os.environ.copy()
+        for clave in CLAVES + ("DEBATE_SIMULADO",):
+            env.pop(clave, None)
+        env.update(extra)
+        env["PYTHONIOENCODING"] = "utf-8"
+        return subprocess.run(
+            [sys.executable, "main.py"],
+            cwd=RAIZ,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=180,
+        )
+
+    def _informe_nuevo(self):
+        nuevos = [p for p in self.informes.glob("informe_*.json") if p.name not in self._antes]
+        self.assertTrue(nuevos)
+        return json.loads(max(nuevos, key=lambda p: p.stat().st_mtime).read_text(encoding="utf-8"))
+
+    def test_main_sin_claves(self):
+        proc = self._ejecutar({})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("VEREDICTO", proc.stdout)
+        self.assertIn("Debate omitido", proc.stdout)
+        self.assertIn("Especialista de Fútbol", proc.stdout)
+        self.assertIn("El Escéptico", proc.stdout)
+        self.assertNotIn("COMBINADA NORMAL", proc.stdout)
+        informe = self._informe_nuevo()
+        self.assertFalse(informe["debate"]["activo"])
+        self.assertNotIn(SECRETO_GEMINI, json.dumps(informe))
+
+    def test_main_simulado(self):
+        proc = self._ejecutar({"DEBATE_SIMULADO": "1"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Debate simulado", proc.stdout)
+        self.assertIn("Especialista de Fútbol", proc.stdout)
+        self.assertIn("Especialista de Básquet", proc.stdout)
+        self.assertIn("El Escéptico", proc.stdout)
+        self.assertIn("COMBINADA GRANDE", proc.stdout)
+        self.assertIn("COMBINADA NORMAL", proc.stdout)
+        self.assertIn("Ninguna combinación entra en el rango", proc.stdout)
+        self.assertIn("No es una apuesta real.", proc.stdout)
+        informe = self._informe_nuevo()
+        self.assertTrue(informe["debate"]["activo"])
+        self.assertIn("combinada_normal", informe["debate"])
+        self.assertEqual(len(informe["debate"]["rondas"]), 2)
+        self.assertFalse(informe["debate"]["combinada_normal"]["en_rango"])
+        self.assertTrue(informe["debate"]["combinada_normal"]["veredicto"])
+
+
+if __name__ == "__main__":
+    unittest.main()
