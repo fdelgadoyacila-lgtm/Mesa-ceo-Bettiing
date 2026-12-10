@@ -106,6 +106,7 @@ class Base(unittest.TestCase):
             "MIN_FUTBOL", "MIN_BASQUET", "ESPERA_REINTENTO_DEBATE",
             "CUOTA_NORMAL_MIN", "CUOTA_NORMAL_MAX", "USAR_DEBATE_IA",
             "BUSQUEDA_NORMAL_CANDIDATOS", "TIEMPO_MAX_DEBATE",
+            "TIEMPO_RONDA_1", "TIEMPO_RONDA_2",
         )
         self._cfg = {nombre: getattr(config, nombre) for nombre in nombres}
         config.ESPERA_REINTENTO_DEBATE = 0
@@ -128,7 +129,7 @@ class TestConfig(Base):
         self.assertEqual(self._cfg["CUOTA_NORMAL_MIN"], 10)
         self.assertEqual(self._cfg["CUOTA_NORMAL_MAX"], 12)
         self.assertEqual(config.MODELOS_GEMINI, [
-            "gemini-flash-lite-latest", "gemini-flash-latest", "gemini-2.5-flash",
+            "gemini-flash-lite-latest", "gemini-2.5-flash-lite", "gemini-flash-latest",
         ])
         self.assertEqual(config.TIEMPO_MAX_TOTAL, 170)
         self.assertEqual(config.MODELOS_GROQ[0], "openai/gpt-oss-120b")
@@ -464,12 +465,12 @@ class TestDebateFlujo(Base):
         self.assertTrue(gemini["valido"])
         self.assertEqual(gemini["modelo"], config.MODELOS_GEMINI[1])
         self.assertEqual(gemini["modelos_intentados"], [
-            config.MODELOS_GEMINI[0], config.MODELOS_GEMINI[0], config.MODELOS_GEMINI[1],
+            config.MODELOS_GEMINI[0], config.MODELOS_GEMINI[1],
         ])
         self.assertNotIn(config.MODELOS_GEMINI[2], gemini["modelos_intentados"])
         self.assertEqual(
-            [modelo for clave, modelo in vistos if clave == "gemini"][:3],
-            [config.MODELOS_GEMINI[0], config.MODELOS_GEMINI[0], config.MODELOS_GEMINI[1]],
+            [modelo for clave, modelo in vistos if clave == "gemini"][:2],
+            [config.MODELOS_GEMINI[0], config.MODELOS_GEMINI[1]],
         )
         groq = resultado["rondas"][0]["participantes"][1]
         self.assertEqual(groq["modelo"], config.MODELOS_GROQ[0])
@@ -665,6 +666,56 @@ class TestDebateFlujo(Base):
         })
         self.assertIn("combinada", texto)
 
+    def test_no_cuenta_valor_negativo(self):
+        os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI
+        os.environ["GROQ_API_KEY"] = SECRETO_GROQ
+
+        def transporte(proveedor, mensajes):
+            if proveedor["clave"] == "groq":
+                return json.dumps({
+                    "combinada": ["s1", "s2"],
+                    "razones": {"s1": "entra", "s2": "valor negativo, no lo apoyo"},
+                    "nota_minimos": "",
+                    "argumentos": [],
+                })
+            return json.dumps({
+                "combinada": ["s1"],
+                "razones": {"s1": "dato de la mesa"},
+                "nota_minimos": "",
+                "argumentos": [],
+            })
+
+        resultado = ejecutar_debate(
+            combinada_ejemplo(), contexto_de(combinada_ejemplo()), transporte=transporte,
+        )
+        self.assertIn("s1", resultado["consenso"]["ids"])
+        self.assertNotIn("s2", resultado["consenso"]["ids"])
+
+    def test_hilo_lento_no_bloquea_el_debate(self):
+        os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI
+        os.environ["GROQ_API_KEY"] = SECRETO_GROQ
+        config.TIEMPO_RONDA_1 = 0.4
+        config.TIEMPO_RONDA_2 = 0.4
+
+        def transporte(proveedor, mensajes):
+            time.sleep(300)
+            return json.dumps({
+                "combinada": ["s1"],
+                "razones": {"s1": "tarde"},
+                "nota_minimos": "",
+                "argumentos": [],
+            })
+
+        inicio = time.monotonic()
+        resultado = ejecutar_debate(
+            combinada_ejemplo(), contexto_de(combinada_ejemplo()), transporte=transporte,
+        )
+        tardó = time.monotonic() - inicio
+        presupuesto = config.TIEMPO_RONDA_1 + config.TIEMPO_RONDA_2
+        self.assertLess(tardó, presupuesto + 2)
+        self.assertTrue(resultado["tiempo_agotado"])
+        self.assertIn("tiempo agotado", resultado["motivo"])
+
     def test_tiempo_agotado_no_empieza(self):
         os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI
         os.environ["GROQ_API_KEY"] = SECRETO_GROQ
@@ -688,12 +739,13 @@ class TestDebateFlujo(Base):
     def test_tiempo_agotado_cierra_con_la_ronda_1(self):
         os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI
         os.environ["GROQ_API_KEY"] = SECRETO_GROQ
-        config.TIEMPO_MAX_DEBATE = 0.05
+        config.TIEMPO_MAX_DEBATE = 10
+        config.TIEMPO_RONDA_1 = 2
+        config.TIEMPO_RONDA_2 = 0.3
 
         def transporte(proveedor, mensajes):
-            time.sleep(0.12)
-            if proveedor["modelo"] != config.MODELOS_GEMINI[0] and proveedor["clave"] == "gemini":
-                raise AssertionError("no debía probar un modelo de reserva")
+            if "RONDA 2" in mensajes[-1]["content"]:
+                time.sleep(300)
             return json.dumps({
                 "combinada": ["s1"],
                 "razones": {"s1": "dato de la mesa"},
@@ -706,7 +758,7 @@ class TestDebateFlujo(Base):
         )
         self.assertTrue(resultado["tiempo_agotado"])
         self.assertIn("tiempo agotado", resultado["motivo"])
-        self.assertEqual(resultado["llamadas"], 2)
+        self.assertEqual(resultado["llamadas"], 4)
         self.assertTrue(all(p.get("valido") for p in resultado["rondas"][0]["participantes"]))
         self.assertTrue(all(
             p.get("error") == "tiempo agotado" for p in resultado["rondas"][1]["participantes"]

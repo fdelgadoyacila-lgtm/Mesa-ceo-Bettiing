@@ -11,7 +11,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from config import MIN_PARTIDOS_MUESTRA, TIMEOUT_ESPN, TIEMPO_MAX_ESPN, ULTIMOS_PARTIDOS
@@ -70,31 +69,60 @@ def completar_desde_espn(selecciones, datos, presupuesto=None):
         fin = min(fin, presupuesto._fin)
     _limite_monotonic = fin
     try:
-        _prefetch_ligas(pendientes)
-        trabajadores = min(8, len(pendientes))
-        with ThreadPoolExecutor(max_workers=trabajadores) as pool:
-            futuros = {
-                pool.submit(_ficha_segura, sel): (i, sel) for i, sel in pendientes
-            }
-            for futuro, (i, sel) in futuros.items():
-                etiqueta = _etiqueta(sel)
-                try:
-                    ficha, motivo = futuro.result()
-                except Exception as exc:
-                    print(f"ESPN: {etiqueta}: error inesperado ({exc}).")
-                    continue
-                if ficha:
-                    datos[i] = ficha
-                    n_h2h = len(ficha.get("enfrentamientos") or [])
-                    if n_h2h == 1:
-                        texto_h2h = "1 enfrentamiento directo"
-                    else:
-                        texto_h2h = f"{n_h2h} enfrentamientos directos"
-                    print(f"ESPN: {etiqueta}: {len(ficha['aciertos'])} partidos, {texto_h2h}.")
-                elif motivo:
-                    print(f"ESPN: {etiqueta}: {motivo}")
+        _prefetch_ligas(pendientes, fin)
+        _consultar_selecciones(pendientes, datos, fin)
     finally:
         _limite_monotonic = anterior
+
+
+def _esperar_hilos(hilos, fin):
+    """Espera solo hasta fin. Los hilos son daemon: no se bloquea al salir."""
+    for hilo in hilos:
+        queda = fin - time.monotonic()
+        if queda <= 0:
+            break
+        hilo.join(queda)
+
+
+def _consultar_selecciones(pendientes, datos, fin):
+    cajas = []
+    hilos = []
+    for i, sel in pendientes:
+        caja = {"listo": False, "ficha": None, "motivo": None, "error": None}
+        cajas.append((i, sel, caja))
+
+        def trabajo(sel=sel, caja=caja):
+            try:
+                ficha, motivo = _ficha_segura(sel)
+            except Exception as exc:
+                caja["error"] = exc
+            else:
+                caja["ficha"] = ficha
+                caja["motivo"] = motivo
+            caja["listo"] = True
+
+        hilo = threading.Thread(target=trabajo, daemon=True)
+        hilo.start()
+        hilos.append(hilo)
+    _esperar_hilos(hilos, fin)
+    for i, sel, caja in cajas:
+        if not caja["listo"]:
+            print(f"ESPN: {_etiqueta(sel)}: tiempo agotado")
+            continue
+        if caja["error"] is not None:
+            print(f"ESPN: {_etiqueta(sel)}: error inesperado ({caja['error']}).")
+            continue
+        ficha, motivo = caja["ficha"], caja["motivo"]
+        if ficha:
+            datos[i] = ficha
+            n_h2h = len(ficha.get("enfrentamientos") or [])
+            if n_h2h == 1:
+                texto_h2h = "1 enfrentamiento directo"
+            else:
+                texto_h2h = f"{n_h2h} enfrentamientos directos"
+            print(f"ESPN: {_etiqueta(sel)}: {len(ficha['aciertos'])} partidos, {texto_h2h}.")
+        elif motivo:
+            print(f"ESPN: {_etiqueta(sel)}: {motivo}")
 
 
 def _ficha_segura(sel):
@@ -104,7 +132,7 @@ def _ficha_segura(sel):
         return None, f"error inesperado ({exc})"
 
 
-def _prefetch_ligas(pendientes):
+def _prefetch_ligas(pendientes, fin):
     urls = []
     vistos = set()
     for _, sel in pendientes:
@@ -121,8 +149,10 @@ def _prefetch_ligas(pendientes):
                 urls.append(url)
     if not urls:
         return
-    with ThreadPoolExecutor(max_workers=min(8, len(urls))) as pool:
-        list(pool.map(cargar_equipos, urls))
+    hilos = [threading.Thread(target=cargar_equipos, args=(url,), daemon=True) for url in urls]
+    for hilo in hilos:
+        hilo.start()
+    _esperar_hilos(hilos, fin)
 
 
 def ficha_seleccion(sel):
@@ -281,11 +311,17 @@ def calendario_tenis(liga, player_id, nombre):
         anio, mes = _mes_anterior(anio, mes)
         meses.append(ym)
 
-    def bajar(ym):
-        return obtener_json(f"{_BASE}/tennis/{liga}/scoreboard?dates={ym}")
+    descargas = [None] * len(meses)
 
-    with ThreadPoolExecutor(max_workers=min(6, len(meses))) as pool:
-        descargas = list(pool.map(bajar, meses))
+    def bajar(indice, ym):
+        descargas[indice] = obtener_json(f"{_BASE}/tennis/{liga}/scoreboard?dates={ym}")
+
+    hilos = []
+    for indice, ym in enumerate(meses):
+        hilo = threading.Thread(target=bajar, args=(indice, ym), daemon=True)
+        hilo.start()
+        hilos.append(hilo)
+    _esperar_hilos(hilos, _limite_monotonic or (time.monotonic() + TIEMPO_MAX_ESPN))
 
     for ym, payload in zip(meses, descargas):
         if payload is None:
@@ -568,8 +604,18 @@ def resolver_equipo(pares, nombre):
 def _bajar_ligas(pares):
     if len(pares) <= 1:
         return [cargar_equipos(url) for _, url in pares]
-    with ThreadPoolExecutor(max_workers=min(8, len(pares))) as pool:
-        return list(pool.map(lambda par: cargar_equipos(par[1]), pares))
+    listas = [None] * len(pares)
+
+    def bajar(indice, url):
+        listas[indice] = cargar_equipos(url)
+
+    hilos = []
+    for indice, (_, url) in enumerate(pares):
+        hilo = threading.Thread(target=bajar, args=(indice, url), daemon=True)
+        hilo.start()
+        hilos.append(hilo)
+    _esperar_hilos(hilos, _limite_monotonic or (time.monotonic() + TIEMPO_MAX_ESPN))
+    return listas
 
 
 def cargar_equipos(url):

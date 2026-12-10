@@ -75,8 +75,10 @@ TIEMPO_MAX_DEBATE = 120
 TIEMPO_MIN_RESPALDO = 12
 TIMEOUT_DEBATE = TIMEOUT_LLAMADA_IA
 ESPERA_REINTENTO_DEBATE = 3
-# La carga de ESPN (en paralelo) no pasa de este tope.
-TIEMPO_MAX_ESPN = 18
+# Presupuesto fijo por etapa. 15 + 65 + 65 deja margen dentro de los 170 s.
+TIEMPO_MAX_ESPN = 15
+TIEMPO_RONDA_1 = 65
+TIEMPO_RONDA_2 = 65
 TIMEOUT_ESPN = 5
 # Tope de salida. Groq cuenta este tope en la cuota; 1500 cabe en el tramo gratuito.
 MAX_TOKENS_DEBATE = 1500
@@ -99,10 +101,11 @@ URL_OPENROUTER = "https://openrouter.ai/api/v1"
 # el siguiente. Un 400, 404, 413 u otro 4xx (salvo 401 y 403) pasa al siguiente
 # sin reintentar el mismo. 401 y 403 saltan el proveedor.
 # El lite va primero: en una corrida real los dos anteriores fallaron y este respondió.
+# Si el primero responde 503, se prueba el siguiente enseguida, sin reintentar.
 MODELOS_GEMINI = [
     "gemini-flash-lite-latest",
+    "gemini-2.5-flash-lite",
     "gemini-flash-latest",
-    "gemini-2.5-flash",
 ]
 MODELOS_GROQ = [
     "openai/gpt-oss-120b",

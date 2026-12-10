@@ -269,13 +269,13 @@ def _nota_disponibles(catalogo):
     partes = []
     if n_f < config.MIN_FUTBOL:
         partes.append(
-            f"hay {n_f} {_palabra_selecciones(n_f)} de fútbol y el mínimo es {config.MIN_FUTBOL}; "
-            "hay que incluir todas"
+            f"hay {n_f} {_palabra_selecciones(n_f)} de fútbol y el tope es {config.MIN_FUTBOL}; "
+            "no rellenes sin valor"
         )
     if n_b < config.MIN_BASQUET:
         partes.append(
-            f"hay {n_b} {_palabra_selecciones(n_b)} de básquet y el mínimo es {config.MIN_BASQUET}; "
-            "hay que incluir todas"
+            f"hay {n_b} {_palabra_selecciones(n_b)} de básquet y el tope es {config.MIN_BASQUET}; "
+            "no rellenes sin valor"
         )
     if not partes:
         return ""
@@ -310,8 +310,9 @@ def _mensajes(proveedor, ronda, catalogo, contexto, propia, ajenas):
         f"{rol['enfoque']}\n"
         "Usa solo los datos del mensaje. No inventes estadísticas, fuentes ni cuotas.\n"
         "Responde en español, solo con un objeto JSON, sin markdown.\n"
-        f"Mínimo {config.MIN_FUTBOL} de fútbol y {config.MIN_BASQUET} de básquet; "
-        "si hay menos, incluye todas y dilo en nota_minimos.\n"
+        f"Incluye SOLO selecciones que apoyas. Tope: {config.MIN_FUTBOL} de fútbol "
+        f"y {config.MIN_BASQUET} de básquet; si no hay valor, menos. "
+        "No incluyas un pick de valor negativo.\n"
         "Analizas toda la combinada. En la ronda 2 argumenta desde tu rol "
         "(de_acuerdo o en_desacuerdo). Si solo adviertes, no vetas.\n"
         'Esquema: {"combinada":["id"],"razones":{"id":"motivo breve"},'
@@ -987,7 +988,7 @@ def ejecutar_debate(combinada, contexto, transporte=None, presupuesto=None):
         "combinada_normal": None,
     }
 
-    listas = _listas_para_consenso(ronda1, ronda2)
+    listas = _listas_para_consenso(ronda1, ronda2, catalogo)
     consenso = armar_consenso(catalogo, listas)
     if consenso is None:
         if not tiempo_agotado:
@@ -1111,6 +1112,8 @@ def _pedir_con_respaldo(proveedor, mensajes, transporte, espera, llamadas, ids_v
                 if e.code in (401, 403):
                     return _fallo(ultimo, intentados, errores)
                 # El modelo de reserva no se reintenta: ya es el plan B.
+                if proveedor.get("clave") == "gemini" and e.code == 503:
+                    break
                 if _es_sobrecarga(e.code) and intento == 1 and indice == 0:
                     if reloj is not None and reloj.queda() < config.TIEMPO_MIN_RESPALDO:
                         anotar(modelo, "tiempo agotado")
@@ -1193,12 +1196,22 @@ def _cerrar_respuesta(proveedor, respuesta, ids_validos):
     return ficha
 
 
+def _presupuesto_ronda(numero, reloj):
+    tope = config.TIEMPO_RONDA_1 if numero == 1 else config.TIEMPO_RONDA_2
+    fin = time.monotonic() + tope
+    if reloj is not None:
+        fin = min(fin, reloj._fin)
+    return fin
+
+
 def _ronda(numero, disponibles, catalogo, contexto, propias, ids_validos, pedir, reloj):
-    """Los proveedores de la ronda hablan a la vez."""
-    if reloj is not None and reloj.agotado():
+    """Los proveedores hablan a la vez. La ronda no espera hilos tardíos."""
+    fin = _presupuesto_ronda(numero, reloj)
+    if fin <= time.monotonic():
         return [_ficha_vacia(p, "tiempo agotado") for p in disponibles], True
 
     participantes = [None] * len(disponibles)
+    candado_ronda = threading.Lock()
 
     def trabajo(indice, proveedor):
         propia = propias.get(proveedor["clave"]) if numero == 2 else None
@@ -1207,31 +1220,80 @@ def _ronda(numero, disponibles, catalogo, contexto, propias, ids_validos, pedir,
             ajenas = [propias[p["clave"]] for p in disponibles if p["clave"] != proveedor["clave"]]
         mensajes = _mensajes(proveedor, numero, catalogo, contexto, propia, ajenas)
         respuesta = pedir(proveedor, mensajes)
-        participantes[indice] = _cerrar_respuesta(proveedor, respuesta, ids_validos)
+        ficha = _cerrar_respuesta(proveedor, respuesta, ids_validos)
+        with candado_ronda:
+            if time.monotonic() <= fin:
+                participantes[indice] = ficha
 
     hilos = []
     for indice, proveedor in enumerate(disponibles):
-        hilo = threading.Thread(target=trabajo, args=(indice, proveedor), name=f"debate-{proveedor['clave']}")
+        hilo = threading.Thread(
+            target=trabajo, args=(indice, proveedor),
+            name=f"debate-{proveedor['clave']}", daemon=True,
+        )
         hilo.start()
         hilos.append(hilo)
     for hilo in hilos:
-        hilo.join()
-    agotado = any((p or {}).get("error") == "tiempo agotado" for p in participantes)
+        queda = fin - time.monotonic()
+        if queda <= 0:
+            break
+        hilo.join(queda)
+    with candado_ronda:
+        for indice, proveedor in enumerate(disponibles):
+            if participantes[indice] is None:
+                participantes[indice] = _ficha_vacia(proveedor, "tiempo agotado")
+    agotado = any(p.get("error") == "tiempo agotado" for p in participantes)
     return participantes, agotado
 
 
-def _listas_para_consenso(ronda1, ronda2):
+def _valor_negativo(participante, ident):
+    textos = []
+    razon = (participante.get("razones") or {}).get(ident)
+    if isinstance(razon, str):
+        textos.append(razon)
+    for arg in participante.get("argumentos") or []:
+        if isinstance(arg, dict) and str(arg.get("id")) == ident and isinstance(arg.get("motivo"), str):
+            textos.append(arg["motivo"])
+    for texto in textos:
+        limpio = normalizar(texto)
+        if "valor negativo" in limpio or "negative value" in limpio:
+            return True
+    return False
+
+
+def _combinada_contada(participante, catalogo):
+    """No cuenta un pick que el propio modelo marca con valor negativo, ni el exceso del tope."""
+    deporte = {s["id"]: s["deporte_clave"] for s in catalogo}
+    n_f = n_b = 0
+    utiles = []
+    for ident in participante.get("combinada") or []:
+        if _valor_negativo(participante, ident):
+            continue
+        clave = deporte.get(ident)
+        if clave == "futbol":
+            if n_f >= config.MIN_FUTBOL:
+                continue
+            n_f += 1
+        elif clave == "baloncesto":
+            if n_b >= config.MIN_BASQUET:
+                continue
+            n_b += 1
+        utiles.append(ident)
+    return utiles
+
+
+def _listas_para_consenso(ronda1, ronda2, catalogo):
     """La ronda 2 manda. Si el tiempo la cortó, vale la respuesta de la ronda 1."""
     previas = {p["clave"]: p for p in ronda1}
     listas = []
     for p in ronda2:
         if p.get("valido"):
-            listas.append(p["combinada"])
+            listas.append(_combinada_contada(p, catalogo))
             continue
         if p.get("error") == "tiempo agotado":
             previa = previas.get(p["clave"])
             if previa and previa.get("valido"):
-                listas.append(previa["combinada"])
+                listas.append(_combinada_contada(previa, catalogo))
     return listas
 
 
