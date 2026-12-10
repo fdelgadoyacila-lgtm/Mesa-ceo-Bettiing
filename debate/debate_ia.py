@@ -17,8 +17,6 @@ from utilidades import a_numero, deporte_canonico, normalizar
 
 _TOPE_TEXTO = 8000
 _TOPE_MOTIVO = 400
-# Tope duro para no disparar 2^n si alguien sube el valor de config.
-_TOPE_CANDIDATOS = 16
 
 
 def clasificar_deporte(nombre):
@@ -41,8 +39,10 @@ class Reloj:
     def agotado(self):
         return self.queda() <= 0
 
-    def timeout_llamada(self):
-        return max(0.1, min(config.TIMEOUT_INTENTO_IA, max(0.0, self.queda())))
+    def timeout_llamada(self, tope=None):
+        if tope is None:
+            tope = config.TIMEOUT_INTENTO_IA
+        return max(0.1, min(tope, max(0.0, self.queda())))
 
 
 def _modo_simulado():
@@ -305,14 +305,17 @@ def _texto_propuesta(p):
 
 def _mensajes(proveedor, ronda, catalogo, contexto, propia, ajenas, extra=""):
     rol = _rol(proveedor["clave"])
+    umbral, nota_umbral = resolver_umbral(catalogo)
     sistema = (
         f"Eres {rol['nombre']} en {config.NOMBRE_MESA}. Simulación: no apuestes.\n"
         f"{rol['enfoque']}\n"
         "Usa solo los datos del mensaje. No inventes estadísticas, fuentes ni cuotas.\n"
         "Responde en español, solo con un objeto JSON, sin markdown.\n"
+        "La mesa arma una combinada de varios partidos, nunca una sola jugada.\n"
         "Incluye SOLO selecciones que apoyas. No incluyas un pick de valor negativo.\n"
-        f"La probabilidad conjunta es el producto de las p del modelador. "
-        f"El objetivo es al menos {config.PROB_CONJUNTA_MINIMA:.0%}.\n"
+        f"Cada pick debe tener p >= {umbral:.0%} según el modelador. "
+        "Objetivo: mínimo 4 picks, idealmente de 5 a 8, solo entre los que cumplen ese umbral.\n"
+        "La probabilidad conjunta y la cuota total se informan; no sirven para dejar picks fuera.\n"
         "Analizas toda la combinada. En la ronda 2 argumenta desde tu rol "
         "(de_acuerdo o en_desacuerdo). Si solo adviertes, no vetas.\n"
         'Esquema: {"combinada":["id"],"razones":{"id":"motivo breve"},'
@@ -322,8 +325,10 @@ def _mensajes(proveedor, ronda, catalogo, contexto, propia, ajenas, extra=""):
     previo = extra or ""
     if ronda == 1:
         usuario = (
-            "RONDA 1. Parlay propio. Elige TU mejor parlay de la combinada del usuario. "
-            "Por cada pick, di por qué puede pasar. Da probabilidad_conjunta.\n"
+            "RONDA 1. Parlay propio. Arma TU combinada de varios partidos, nunca una sola jugada. "
+            f"Elige solo picks con p >= {umbral:.0%}. Mínimo 4, idealmente 5 a 8. "
+            "Incluye probabilidad_conjunta y cuota_total como información.\n"
+            + nota_umbral + "\n"
             + mesa
         )
     elif ronda == 2:
@@ -691,6 +696,38 @@ def transporte_http(proveedor, mensajes):
     return texto_de_chat(payload)
 
 
+def _probabilidad(s):
+    p = s.get("probabilidad_estimada")
+    if isinstance(p, (int, float)) and not isinstance(p, bool):
+        return float(p)
+    return None
+
+
+def resolver_umbral(catalogo):
+    """80 % por pick. Si hay menos de 3 en la entrada, baja a 75 % y luego a 70 %."""
+    def cuantos(umbral):
+        return sum(1 for s in catalogo if (_probabilidad(s) or -1) + 1e-12 >= umbral)
+
+    n80 = cuantos(config.PROB_PICK_MIN)
+    if n80 >= config.MIN_PICKS_ACUERDO:
+        return config.PROB_PICK_MIN, (
+            f"Umbral por pick: p >= {config.PROB_PICK_MIN:.0%}. "
+            f"Hay {n80} selecciones en la entrada."
+        )
+    n75 = cuantos(config.PROB_PICK_MEDIA)
+    if n75 >= config.MIN_PICKS_ACUERDO:
+        return config.PROB_PICK_MEDIA, (
+            f"En la entrada hay {n80} selecciones con p >= {config.PROB_PICK_MIN:.0%}, menos de 3. "
+            f"El umbral por pick baja a {config.PROB_PICK_MEDIA:.0%} ({n75} selecciones)."
+        )
+    n70 = cuantos(config.PROB_PICK_BAJA)
+    return config.PROB_PICK_BAJA, (
+        f"En la entrada hay {n80} selecciones con p >= {config.PROB_PICK_MIN:.0%} "
+        f"y {n75} con p >= {config.PROB_PICK_MEDIA:.0%}, menos de 3. "
+        f"El umbral por pick baja a {config.PROB_PICK_BAJA:.0%} ({n70} selecciones)."
+    )
+
+
 def armar_consenso(catalogo, listas):
     """Ronda 3, en código: mayoría y, si falta, votos y valor del modelador."""
     por_id = {s["id"]: s for s in catalogo}
@@ -730,38 +767,97 @@ def armar_consenso(catalogo, listas):
     }
 
 
-def recortar_por_probabilidad(catalogo, ids, minimo=None):
-    """Si el producto de p es conocido y queda bajo el 80 %, suelta la p más baja."""
-    if minimo is None:
-        minimo = config.PROB_CONJUNTA_MINIMA
+def cerrar_acuerdo(catalogo, listas_r3, votos_previos=None):
+    """Mayoría de la ronda 3, solo picks con p >= umbral, y al menos 3 si hay votos previos."""
+    umbral, nota_umbral = resolver_umbral(catalogo)
+    previos = votos_previos or {}
     por_id = {s["id"]: s for s in catalogo}
-    quedan = [ident for ident in ids if ident in por_id]
+    orden = {s["id"]: i for i, s in enumerate(catalogo)}
+    consenso = armar_consenso(catalogo, listas_r3)
+    if consenso is None:
+        consenso = {
+            "ids": [],
+            "votos": {s["id"]: 0 for s in catalogo},
+            "votantes": 0,
+            "por_mayoria": [],
+            "relleno": [],
+            "nota_minimos": "",
+        }
+
+    def pasa(ident):
+        p = _probabilidad(por_id[ident]) if ident in por_id else None
+        return p is not None and p + 1e-12 >= umbral
+
+    mayoria = [ident for ident in consenso["ids"] if pasa(ident)]
     descartes = []
-
-    def probabilidad(ident):
-        p = por_id[ident].get("probabilidad_estimada")
-        if isinstance(p, (int, float)) and not isinstance(p, bool):
-            return float(p)
-        return None
-
-    while quedan:
-        conocidas = [probabilidad(ident) for ident in quedan]
-        if any(p is None for p in conocidas):
-            return quedan, descartes, None
-        prod = 1.0
-        for p in conocidas:
-            prod *= p
-        if prod + 1e-12 >= minimo:
-            return quedan, descartes, prod
-        peor = min(quedan, key=lambda ident: (probabilidad(ident), ident))
+    for ident in consenso["ids"]:
+        if pasa(ident):
+            continue
         descartes.append({
-            "id": peor,
-            "p": probabilidad(peor),
-            "probabilidad_antes": prod,
-            "motivo": "producto bajo el 80 %; se suelta la p más baja",
+            "id": ident,
+            "p": _probabilidad(por_id[ident]) if ident in por_id else None,
+            "motivo": f"p bajo el umbral por pick ({umbral:.0%})",
         })
-        quedan.remove(peor)
-    return [], descartes, 1.0
+
+    ids = list(mayoria)
+    relleno = []
+    if len(ids) < config.MIN_PICKS_ACUERDO:
+        candidatos = []
+        for s in catalogo:
+            ident = s["id"]
+            if ident in ids or previos.get(ident, 0) < 1 or not pasa(ident):
+                continue
+            candidatos.append(s)
+        candidatos.sort(key=lambda s: (-_probabilidad(s), -previos.get(s["id"], 0), s["id"]))
+        for s in candidatos:
+            if len(ids) >= config.MIN_PICKS_ACUERDO:
+                break
+            ids.append(s["id"])
+            relleno.append({
+                "id": s["id"],
+                "motivo": "completa hasta 3 con voto en las rondas 1 o 2 y p sobre el umbral",
+            })
+
+    nota = ""
+    if len(ids) == 1:
+        nota = (
+            "No se deja la combinada en un solo pick: "
+            "no hay otra selección con voto en las rondas 1 o 2 y p sobre el umbral."
+        )
+        ids = []
+    elif len(ids) < config.MIN_PICKS_ACUERDO:
+        if ids:
+            nota = (
+                f"Quedan {len(ids)} selecciones con p >= {umbral:.0%} y con voto. "
+                "No hay una tercera."
+            )
+        else:
+            nota = f"Ninguna selección con voto llega al umbral por pick ({umbral:.0%})."
+
+    ids.sort(key=lambda ident: orden.get(ident, 10**9))
+    consenso.update({
+        "ids": ids,
+        "ids_mayoria": mayoria,
+        "relleno": relleno,
+        "descartes": descartes,
+        "umbral_pick": umbral,
+        "nota_umbral": nota_umbral,
+        "nota_minimos": nota,
+        "probabilidad_conjunta": _producto_conocido(catalogo, ids) if ids else None,
+        "cuota_informativa": _cuota_producto(catalogo, ids) if ids else None,
+    })
+    return consenso
+
+
+def _cuota_producto(catalogo, ids):
+    por_id = {s["id"]: s for s in catalogo}
+    prod = 1.0
+    for ident in ids:
+        cuota = por_id.get(ident, {}).get("cuota")
+        if not isinstance(cuota, (int, float)) or isinstance(cuota, bool) or cuota <= 0:
+            return None
+        prod *= float(cuota)
+    return prod
 
 
 def _valor_orden(s):
@@ -785,13 +881,16 @@ def _distancia(prod):
 
 
 def armar_combinada_normal(catalogo, votos):
-    """Busca una combinada con cuota entre el mínimo y el máximo.
+    """Arma la cuota 10-12 con los picks votados, de mayor p a menor.
 
-    Ordena por votos y luego por valor del modelador. Prueba las combinaciones
-    de las más votadas y también el acumulado en ese orden. Si ninguna entra
+    Suma en ese orden mientras el producto no pase el máximo. Si ninguno entra
     en el rango, se queda con la más cercana.
     """
-    utiles = [s for s in catalogo if isinstance(s.get("cuota"), (int, float)) and s["cuota"] > 1]
+    utiles = [
+        s for s in catalogo
+        if isinstance(s.get("cuota"), (int, float)) and not isinstance(s.get("cuota"), bool)
+        and s["cuota"] > 1 and votos.get(s["id"], 0) > 0
+    ]
     if not utiles:
         return {
             "en_rango": False,
@@ -804,92 +903,53 @@ def armar_combinada_normal(catalogo, votos):
             "cuota_max": config.CUOTA_NORMAL_MAX,
         }
 
+    def p_de(s):
+        p = _probabilidad(s)
+        return p if p is not None else -1.0
+
     ordenados = sorted(utiles, key=lambda s: (
-        -votos.get(s["id"], 0),
+        -p_de(s),
         -_valor_orden(s),
-        -(s["probabilidad_estimada"] if s["probabilidad_estimada"] is not None else -1e9),
+        -votos.get(s["id"], 0),
         s["id"],
     ))
-    posicion = {s["id"]: i for i, s in enumerate(ordenados)}
-    tope = min(len(ordenados), int(config.BUSQUEDA_NORMAL_CANDIDATOS), _TOPE_CANDIDATOS)
-    base = ordenados[:tope]
-    resto = ordenados[tope:]
 
-    mejor_rango = None
     mejor_cerca = None
 
-    def puntaje(grupo, prod):
-        return (
-            sum(votos.get(s["id"], 0) for s in grupo),
-            sum(_valor_orden(s) for s in grupo),
-            sum(s["probabilidad_estimada"] or 0 for s in grupo),
-            -sum(posicion[s["id"]] for s in grupo),
-            -abs(round(prod, 6) - (config.CUOTA_NORMAL_MIN + config.CUOTA_NORMAL_MAX) / 2),
-        )
-
-    def considerar(grupo, prod, metodo):
-        nonlocal mejor_rango, mejor_cerca
+    def anotar(grupo, prod):
+        nonlocal mejor_cerca
         if not grupo or prod <= 0:
             return
-        clave = puntaje(grupo, prod)
-        if _en_rango(prod):
-            if mejor_rango is None or clave > mejor_rango[0]:
-                mejor_rango = (clave, grupo, prod, metodo)
-            return
-        cerca = (-_distancia(prod),) + clave
-        if mejor_cerca is None or cerca > mejor_cerca[0]:
-            mejor_cerca = (cerca, grupo, prod, metodo)
+        clave = (-_distancia(prod), sum(p_de(s) for s in grupo), sum(votos.get(s["id"], 0) for s in grupo))
+        if mejor_cerca is None or clave > mejor_cerca[0]:
+            mejor_cerca = (clave, list(grupo), prod)
 
-    def producto(grupo):
-        prod = 1.0
-        for s in grupo:
-            prod *= s["cuota"]
-        return prod
-
-    n = len(base)
-    debajo = [(1.0, ())]
-    for mascara in range(1, 1 << n):
-        grupo = [base[b] for b in range(n) if mascara & (1 << b)]
-        prod = producto(grupo)
-        considerar(grupo, prod, "busqueda")
-        if round(prod, 6) < config.CUOTA_NORMAL_MIN:
-            debajo.append((prod, tuple(grupo)))
-
-    for prod, grupo in debajo:
-        for extra in resto:
-            considerar(list(grupo) + [extra], prod * extra["cuota"], "busqueda")
-
-    # Acumulado en orden: se salta la selección que se pasaría del máximo.
     grupo = []
     prod = 1.0
+    en_rango_grupo = None
     for s in ordenados:
         nueva = prod * s["cuota"]
-        if round(nueva, 6) <= config.CUOTA_NORMAL_MAX:
-            grupo.append(s)
-            prod = nueva
-            if _en_rango(prod):
-                break
-    considerar(list(grupo), prod, "acumulado")
-
-    # Prefijo hasta alcanzar el mínimo, aunque se pase.
-    grupo = []
-    prod = 1.0
-    for s in ordenados:
+        if grupo and round(nueva, 6) > config.CUOTA_NORMAL_MAX:
+            anotar(grupo + [s], nueva)
+            continue
         grupo.append(s)
-        prod *= s["cuota"]
-        if round(prod, 6) >= config.CUOTA_NORMAL_MIN:
+        prod = nueva
+        anotar(grupo, prod)
+        if _en_rango(prod):
+            en_rango_grupo = (list(grupo), prod)
             break
-    considerar(list(grupo), prod, "prefijo")
-    considerar(list(ordenados), producto(ordenados), "completa")
+        if round(prod, 6) > config.CUOTA_NORMAL_MAX:
+            break
 
-    if mejor_rango is not None:
-        _, grupo, prod, metodo = mejor_rango
+    if en_rango_grupo is not None:
+        grupo, prod = en_rango_grupo
         en_rango = True
+        metodo = "por probabilidad"
     else:
-        _, grupo, prod, metodo = mejor_cerca
+        _, grupo, prod = mejor_cerca
         en_rango = False
+        metodo = "mas cercana"
 
-    grupo = sorted(grupo, key=lambda s: posicion[s["id"]])
     cuota = round(prod, 4)
     return {
         "en_rango": en_rango,
@@ -1047,17 +1107,13 @@ def ejecutar_debate(combinada, contexto, transporte=None, presupuesto=None):
 
     ronda3 = hechas[2]["participantes"]
     listas = [_combinada_contada(p, catalogo) for p in ronda3 if p.get("valido")]
-    consenso = armar_consenso(catalogo, listas)
-    if consenso is None:
-        consenso = {
-            "ids": [], "votos": {}, "votantes": 0, "por_mayoria": [],
-            "relleno": [], "nota_minimos": "",
-        }
-    ids_80, descartes, prod = recortar_por_probabilidad(catalogo, consenso["ids"])
-    consenso["ids_mayoria"] = list(consenso["ids"])
-    consenso["ids"] = ids_80
-    consenso["descartes"] = descartes
-    consenso["probabilidad_conjunta"] = prod
+    votos_r1 = _contar_votos(hechas[0]["participantes"], catalogo)
+    votos_r2 = _contar_votos(hechas[1]["participantes"], catalogo)
+    votos_r3 = _contar_votos(ronda3, catalogo)
+    consenso = cerrar_acuerdo(catalogo, listas, _sumar_votos(votos_r1, votos_r2))
+    # Los votos que se muestran son los de la ronda 3; el relleno usa las rondas 1 y 2.
+    if consenso.get("votos") is not None:
+        consenso["votos_rondas"] = _sumar_votos(votos_r1, votos_r2, votos_r3)
     texto_acuerdo = _texto_acuerdo(catalogo, consenso)
 
     marca = time.monotonic()
@@ -1093,10 +1149,7 @@ def ejecutar_debate(combinada, contexto, transporte=None, presupuesto=None):
         final["detalle"] = []
         final["cuota_total"] = None
 
-    normal = armar_combinada_normal(
-        [s for s in catalogo if (consenso.get("votos") or {}).get(s["id"], 0) > 0] or catalogo,
-        consenso.get("votos") or {},
-    )
+    normal = armar_combinada_normal(catalogo, consenso.get("votos_rondas") or {})
     if normal["ids"]:
         ticket = evaluar_ticket(_copiar_selecciones(catalogo, normal["ids"]), datos_previos)
         normal.update({
@@ -1164,8 +1217,14 @@ def _texto_acuerdo(catalogo, consenso):
         p = s.get("probabilidad_estimada")
         p_txt = f"{p:.0%}" if isinstance(p, (int, float)) else "sin p"
         lineas.append(f"- {ident} | {s['deporte']} | {s['evento']} | {s['seleccion']} | p={p_txt}")
+    if consenso.get("nota_umbral"):
+        lineas.append(consenso["nota_umbral"])
     for descarte in consenso.get("descartes") or []:
-        lineas.append(f"Se soltó {descarte['id']} (p={descarte['p']}) para subir el producto.")
+        lineas.append(f"Fuera {descarte['id']} (p={descarte['p']}): {descarte['motivo']}")
+    for extra in consenso.get("relleno") or []:
+        lineas.append(f"Suma {extra['id']}: {extra['motivo']}")
+    if consenso.get("nota_minimos"):
+        lineas.append(consenso["nota_minimos"])
     return "\n".join(lineas)
 
 
@@ -1212,16 +1271,24 @@ def _combinada_final(catalogo, consenso, ronda4, jefe):
             if ident in ids and ident in objetados:
                 ids.remove(ident)
                 quitados.append(ident)
+    nota_unica = ""
+    if len(ids) == 1:
+        nota_unica = "No se deja la combinada en un solo pick."
+        ids = []
     prod = _producto_conocido(catalogo, ids) if ids else None
+    recomendada = veredicto == "APRUEBO" and len(ids) >= 2
     return {
         "ids": ids,
         "probabilidad_conjunta": prod,
+        "cuota_informativa": _cuota_producto(catalogo, ids) if ids else None,
         "veredicto_jefe": veredicto,
         "motivo_jefe": motivo,
-        "recomendada": veredicto == "APRUEBO",
+        "recomendada": recomendada,
         "modelo_jefe": participante.get("modelo"),
         "quitados": quitados,
         "descartes": consenso.get("descartes") or [],
+        "nota_umbral": consenso.get("nota_umbral") or "",
+        "nota_minimos": nota_unica or consenso.get("nota_minimos") or "",
     }
 
 
@@ -1335,8 +1402,13 @@ def _pedir_con_respaldo(proveedor, mensajes, transporte, espera, llamadas, ids_v
             intentados.append(modelo)
             copia = dict(proveedor)
             copia["modelo"] = modelo
+            tope_intento = config.TIMEOUT_INTENTO_IA
+            if proveedor.get("clave") == "openrouter":
+                tope_intento = config.TIMEOUT_INTENTO_OPENROUTER
             if reloj is not None:
-                copia["timeout"] = reloj.timeout_llamada()
+                copia["timeout"] = reloj.timeout_llamada(tope_intento)
+            else:
+                copia["timeout"] = tope_intento
             try:
                 texto = _ejecutar_con_reloj(transporte, copia, mensajes, copia.get("timeout") or config.TIMEOUT_INTENTO_IA)
             except urllib.error.HTTPError as e:
@@ -1506,6 +1578,24 @@ def _valor_negativo(participante, ident):
         if "valor negativo" in limpio or "negative value" in limpio:
             return True
     return False
+
+
+def _contar_votos(participantes, catalogo):
+    votos = {s["id"]: 0 for s in catalogo}
+    for p in participantes:
+        if not p.get("valido"):
+            continue
+        for ident in _combinada_contada(p, catalogo):
+            if ident in votos:
+                votos[ident] += 1
+    return votos
+
+
+def _sumar_votos(*mapas):
+    claves = set()
+    for mapa in mapas:
+        claves.update(mapa)
+    return {clave: sum(mapa.get(clave, 0) for mapa in mapas) for clave in claves}
 
 
 def _combinada_contada(participante, catalogo):
@@ -1773,8 +1863,18 @@ def mostrar_debate(debate):
         texto = ", ".join(f"{ident}={votos[ident]}" for ident in votos)
         print(f"Votos de la ronda 3: {texto}")
     print(f"Mayoría: {', '.join(consenso.get('por_mayoria') or []) or 'ninguna'}")
+    if consenso.get("nota_umbral"):
+        print(consenso["nota_umbral"])
     for descarte in consenso.get("descartes") or []:
-        print(f"Se suelta {descarte['id']} (p={descarte['p']}) porque el producto queda bajo el 80 %.")
+        print(f"Fuera {descarte['id']} (p={descarte['p']}): {descarte['motivo']}")
+    for extra in consenso.get("relleno") or []:
+        print(f"Suma {extra['id']}: {extra['motivo']}")
+    if consenso.get("nota_minimos"):
+        print(consenso["nota_minimos"])
+    if consenso.get("probabilidad_conjunta") is not None:
+        print(f"Probabilidad conjunta (información): {consenso['probabilidad_conjunta']:.2%}")
+    if consenso.get("cuota_informativa") is not None:
+        print(f"Cuota total (información): {consenso['cuota_informativa']:.2f}")
 
     final = debate.get("combinada_final") or {}
     print("\n========== COMBINADA FINAL ==========")

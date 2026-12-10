@@ -70,23 +70,31 @@ BUSQUEDA_NORMAL_CANDIDATOS = 12
 TIEMPO_MAX_TOTAL = 170
 # Segundos de cada intento a un modelo. 30 s deja sitio a un respaldo dentro de la ronda.
 TIMEOUT_INTENTO_IA = 30
+# OpenRouter suele tardar más que Gemini y Groq. El primer intento puede usar la ronda.
+TIMEOUT_INTENTO_OPENROUTER = 40
 TIMEOUT_LLAMADA_IA = 30
-TIEMPO_MAX_DEBATE = 120
+# Cubre las rondas (40+40+24+18+14) sin pasar el tope de 170 s del programa.
+TIEMPO_MAX_DEBATE = 140
 # Un modelo de reserva no arranca si queda menos de esto: evita otra espera de 40 s.
 TIEMPO_MIN_RESPALDO = 12
 TIMEOUT_DEBATE = TIMEOUT_LLAMADA_IA
 ESPERA_REINTENTO_DEBATE = 3
 # Un 503 del primer modelo de Gemini se reintenta una sola vez, y solo si queda tiempo.
 ESPERA_REINTENTO_GEMINI = 2
-# Presupuesto fijo por etapa. 12 + 30*4 + 20 = 152, dentro de los 170 s.
-TIEMPO_MAX_ESPN = 12
-TIEMPO_RONDA_1 = 30
-TIEMPO_RONDA_2 = 30
-TIEMPO_RONDA_3 = 30
-TIEMPO_RONDA_4 = 30
-TIEMPO_JEFE = 20
-# Probabilidad conjunta mínima de la combinada acordada (producto de p del modelador).
-PROB_CONJUNTA_MINIMA = 0.80
+# Presupuesto por etapa. 10 + 40 + 40 + 24 + 18 + 14 = 146, dentro de los 170 s.
+# Las rondas 1 y 2 duran más para que OpenRouter alcance a responder.
+TIEMPO_MAX_ESPN = 10
+TIEMPO_RONDA_1 = 40
+TIEMPO_RONDA_2 = 40
+TIEMPO_RONDA_3 = 24
+TIEMPO_RONDA_4 = 18
+TIEMPO_JEFE = 14
+# Cada pick del acuerdo debe alcanzar esta p del modelador. Si en la entrada
+# hay menos de 3, se baja a PROB_PICK_MEDIA y luego a PROB_PICK_BAJA.
+PROB_PICK_MIN = 0.80
+PROB_PICK_MEDIA = 0.75
+PROB_PICK_BAJA = 0.70
+MIN_PICKS_ACUERDO = 3
 TIMEOUT_ESPN = 5
 # Tope de salida. Groq cuenta este tope en la cuota; 1500 cabe en el tramo gratuito.
 MAX_TOKENS_DEBATE = 1500

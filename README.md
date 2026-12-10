@@ -60,15 +60,15 @@ Con `USAR_DEBATE_IA = True` en `config.py`, después de los especialistas y del 
 
 El de fútbol y el de básquet miran toda la combinada, no solo su deporte. El escéptico busca picks débiles, riesgos y cuotas que no cuadran con los datos. Solo advierte: no veta.
 
-1. Ronda 1: cada especialista arma su parlay, con probabilidad conjunta (producto de las p del modelador) de al menos 80 %.
+1. Ronda 1: cada especialista arma una combinada de varios partidos (mínimo 4, idealmente 5 a 8). Solo entran picks con p del modelador de al menos 80 %. Si en la entrada hay menos de 3 así, el umbral baja a 75 % y luego a 70 %, y el informe lo dice. La probabilidad conjunta y la cuota total se muestran, no filtran.
 2. Ronda 2: ve los otros dos parleys y, pick por pick, los apoya o los contradice.
-3. Ronda 3: cada uno entrega su combinada final. El acuerdo se queda con los picks que tienen al menos la mitad de los votos de quienes respondieron. Si el producto de p queda bajo el 80 %, se suelta la p más baja y se anota. No se rellena con picks que nadie respaldó.
+3. Ronda 3: cada uno entrega su combinada final. El acuerdo se queda con los picks que tienen al menos la mitad de los votos y p sobre el umbral. Hacen falta al menos 3. Si no llegan, se completan con los de mayor p que tengan al menos un voto en las rondas 1 o 2. No se rellena sin voto y no se deja un solo pick.
 4. Ronda 4: cada rol revisa solo lo suyo (fútbol, básquet o avisos). El escéptico no veta.
 5. Ronda 5: el Jefe (Groq y, si falla, Gemini) dice APRUEBO o NO APRUEBO. Si no aprueba, no se presenta como recomendada.
 
-Esa es la **combinada final**.
+Esa es la **combinada final**. Las rondas 1 y 2 tienen 40 s para que OpenRouter alcance a responder. Si no contesta en una ronda, las otras siguen.
 
-La **combinada normal** sale de los picks más votados en la ronda 3. Se busca un producto de cuotas entre `CUOTA_NORMAL_MIN` (10) y `CUOTA_NORMAL_MAX` (12). Si ninguna entra, se dice y se muestra la más cercana.
+La **combinada normal** usa los votos de las rondas 1, 2 y 3 (cualquier pick con al menos un voto y sin la etiqueta de valor negativo). Se elige de mayor p a menor hasta que el producto de cuotas caiga entre `CUOTA_NORMAL_MIN` (10) y `CUOTA_NORMAL_MAX` (12). Si ninguna entra, se dice y se muestra la más cercana.
 
 El acta guarda solo respuestas reales y el modelo que las dio.
 
