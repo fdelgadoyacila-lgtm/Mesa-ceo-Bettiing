@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field, asdict
 
 from config import ULTIMOS_PARTIDOS, MIN_PARTIDOS_MUESTRA
-from utilidades import normalizar
+from utilidades import deporte_canonico
 
 
 @dataclass
@@ -35,7 +35,7 @@ class EspecialistaDeporte(Especialista):
     def analizar(self, combinada, contexto):
         op = Opinion(self.clave, self.nombre)
         propias = [(i, s) for i, s in enumerate(combinada["selecciones"])
-                   if normalizar(s["deporte"]) == self.deporte]
+                   if deporte_canonico(s["deporte"]) == self.deporte]
 
         if not propias:
             op.resumen = "No hay selecciones de este deporte."

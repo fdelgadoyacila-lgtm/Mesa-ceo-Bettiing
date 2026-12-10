@@ -41,6 +41,7 @@ VALOR_ESPERADO_MINIMO = 0.03       # +3 % sobre lo que paga la cuota
 CUOTA_MAXIMA_SELECCION = 5.0
 MARGEN_MAXIMO_CASA = 0.08          # 8 %
 EXIGIR_DATOS_VERIFICABLES = True   # datos de entrada con fuente
+USAR_ESPN = True                   # JSON público de ESPN, sin clave; solo lectura
 MARCAR_ESTIMACIONES = True         # todo resultado del modelo va marcado como estimado
 ANALIZAR_CORRELACIONES = True
 

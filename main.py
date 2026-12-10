@@ -3,9 +3,10 @@ import sys
 from datetime import datetime
 
 from config import (ARCHIVO_ENTRADA, ARCHIVO_HISTORIAL, CARPETA_INFORMES, ESPECIALISTAS,
-                    NOMBRE_MESA, STAKE_SIMULADO, ZONA_HORARIA)
+                    NOMBRE_MESA, STAKE_SIMULADO, USAR_ESPN, ZONA_HORARIA)
 from especialistas.director import Director
 from fuentes import obtener_datos
+from fuentes.espn import completar_desde_espn
 from utilidades import a_fecha, a_numero
 
 CAMPOS = ["deporte", "evento", "fecha", "mercado", "seleccion", "cuota"]
@@ -82,7 +83,26 @@ def mostrar_informe(contexto):
     print("Esto es una simulación. No es una apuesta real.")
 
 
-def guardar_informe(combinada, contexto):
+def datos_para_informe(datos):
+    """Copia en memoria de las fichas usadas (archivo o ESPN), para el informe."""
+    filas = []
+    for indice in sorted(datos):
+        registro = datos[indice]
+        if not isinstance(registro, dict):
+            continue
+        filas.append({
+            "indice": indice,
+            "origen": registro.get("origen", "datos_verificados"),
+            "evento": registro.get("evento"),
+            "seleccion": registro.get("seleccion"),
+            "fuente": registro.get("fuente"),
+            "aciertos": list(registro.get("aciertos") or []),
+            "enfrentamientos": list(registro.get("enfrentamientos") or []),
+        })
+    return filas
+
+
+def guardar_informe(combinada, contexto, datos):
     CARPETA_INFORMES.mkdir(parents=True, exist_ok=True)
     ahora = datetime.now(ZONA_HORARIA)
     informe = {
@@ -94,6 +114,7 @@ def guardar_informe(combinada, contexto):
         "prob_combinada_estimada": contexto.get("prob_combinada"),
         "valor_esperado_estimado": contexto.get("valor_esperado"),
         "veredicto": contexto["veredicto"],
+        "datos": datos_para_informe(datos),
         "opiniones": [op.a_dict() for op in contexto["opiniones"]],
     }
     ruta = CARPETA_INFORMES / f"informe_{ahora:%Y%m%d_%H%M%S}.json"
@@ -145,10 +166,12 @@ def iniciar_mesa():
             print("-", a)
 
     datos = obtener_datos(combinada["selecciones"])
+    if USAR_ESPN:
+        completar_desde_espn(combinada["selecciones"], datos)
     contexto = Director().ejecutar(combinada, datos)
 
     mostrar_informe(contexto)
-    ruta, informe = guardar_informe(combinada, contexto)
+    ruta, informe = guardar_informe(combinada, contexto, datos)
     anotar_historial(informe, ruta)
     print(f"\nInforme guardado en {ruta}")
     return 0
