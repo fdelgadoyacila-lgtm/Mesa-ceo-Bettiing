@@ -33,7 +33,7 @@ SEMILLA = 42                       # para que las simulaciones se puedan repetir
 ULTIMOS_PARTIDOS = [5, 10, 15]
 MIN_PARTIDOS_MUESTRA = 10          # con menos, la estadística no se usa
 HISTORIAL_MESES = 24
-MAX_SELECCIONES_COMBINADA = 10
+MAX_SELECCIONES_COMBINADA = None   # sin límite
 
 # Reglas de evaluación
 PROB_MINIMA_SELECCION = 0.50       # por selección, no por combinada

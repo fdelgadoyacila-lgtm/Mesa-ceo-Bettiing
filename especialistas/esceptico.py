@@ -14,7 +14,7 @@ class Esceptico(Especialista):
         sels = combinada["selecciones"]
         probs = contexto["probabilidades"]
 
-        if len(sels) > MAX_SELECCIONES_COMBINADA:
+        if MAX_SELECCIONES_COMBINADA and len(sels) > MAX_SELECCIONES_COMBINADA:
             op.advertencias.append(("alto", f"{len(sels)} selecciones: más del máximo de {MAX_SELECCIONES_COMBINADA}."))
         elif len(sels) >= 4:
             op.advertencias.append(("medio", "Con 4 o más selecciones, el margen de la casa se acumula en cada una."))
