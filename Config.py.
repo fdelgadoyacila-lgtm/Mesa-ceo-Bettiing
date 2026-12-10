@@ -11,6 +11,7 @@ ARCHIVO_ENTRADA = BASE_DIR / "entrada" / "combinada.json"
 ARCHIVO_HISTORIAL = BASE_DIR / "datos" / "historial.json"
 CARPETA_INFORMES = BASE_DIR / "informes"
 CARPETA_FUENTES = BASE_DIR / "fuentes"
+ARCHIVO_DATOS_VERIFICADOS = CARPETA_FUENTES / "datos_verificados.json"
 
 # Integrantes (cada uno con un rol distinto)
 ESPECIALISTAS = {
@@ -28,8 +29,9 @@ ESPECIALISTAS = {
 
 # Análisis
 SIMULACIONES = 15_000
+SEMILLA = 42                       # para que las simulaciones se puedan repetir
 ULTIMOS_PARTIDOS = [5, 10, 15]
-MIN_PARTIDOS_MUESTRA = 5          # con menos, la estadística no se usa
+MIN_PARTIDOS_MUESTRA = 10          # con menos, la estadística no se usa
 HISTORIAL_MESES = 24
 MAX_SELECCIONES_COMBINADA = 10
 
@@ -37,6 +39,7 @@ MAX_SELECCIONES_COMBINADA = 10
 PROB_MINIMA_SELECCION = 0.50       # por selección, no por combinada
 VALOR_ESPERADO_MINIMO = 0.03       # +3 % sobre lo que paga la cuota
 CUOTA_MAXIMA_SELECCION = 5.0
+MARGEN_MAXIMO_CASA = 0.08          # 8 %
 EXIGIR_DATOS_VERIFICABLES = True   # datos de entrada con fuente
 MARCAR_ESTIMACIONES = True         # todo resultado del modelo va marcado como estimado
 ANALIZAR_CORRELACIONES = True
