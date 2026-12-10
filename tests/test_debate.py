@@ -20,10 +20,13 @@ from debate.debate_ia import (
     armar_combinada_normal,
     armar_consenso,
     clasificar_deporte,
+    construir_peticion,
     ejecutar_debate,
     interpretar_respuesta,
     preparar_catalogo,
+    texto_de_gemini,
 )
+from main import ruta_entrada
 from especialistas.base import Opinion
 
 CLAVES = (
@@ -135,6 +138,9 @@ class TestConfig(Base):
         self.assertEqual(config.CLAVE_ENV_GEMINI, "GEMINI_API_KEY")
         self.assertEqual(config.CLAVE_ENV_GROQ, "GROQ_API_KEY")
         self.assertEqual(config.CLAVE_ENV_OPENROUTER, "OPENROUTER_API_KEY")
+        self.assertEqual(config.MAX_TOKENS_DEBATE, 1500)
+        self.assertEqual(config.MAX_TOKENS_OPENROUTER, 4000)
+        self.assertNotIn("openai", config.URL_GEMINI)
 
     def test_clasificar_deporte(self):
         self.assertEqual(clasificar_deporte("Fútbol"), "futbol")
@@ -468,11 +474,155 @@ class TestDebateFlujo(Base):
             )
 
         resultado = ejecutar_debate(combinada_ejemplo(), contexto_de(combinada_ejemplo()), transporte=transporte)
-        self.assertEqual(resultado["llamadas"], 8)
+        self.assertEqual(resultado["llamadas"], 4)
         gemini = resultado["rondas"][0]["participantes"][0]
         self.assertIsNone(gemini["modelo"])
         self.assertEqual(gemini["error"], "HTTP 401")
-        self.assertEqual(gemini["modelos_intentados"], ["gemini-flash-latest", "gemini-flash-latest"])
+        self.assertEqual(gemini["modelos_intentados"], ["gemini-flash-latest"])
+
+    def test_404_y_413_pasan_al_siguiente_sin_reintentar(self):
+        for codigo in (404, 413, 400):
+            with self.subTest(codigo=codigo):
+                os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI
+                os.environ["GROQ_API_KEY"] = SECRETO_GROQ
+                vistos = []
+
+                def transporte(proveedor, mensajes, codigo=codigo, vistos=vistos):
+                    vistos.append(proveedor["modelo"])
+                    if proveedor["clave"] == "gemini" and proveedor["modelo"] == "gemini-flash-latest":
+                        raise urllib.error.HTTPError(
+                            "https://example.test", codigo, "error", {}, io.BytesIO(b""),
+                        )
+                    return json.dumps({
+                        "combinada": ["s1"],
+                        "razones": {"s1": "dato de la mesa"},
+                        "nota_minimos": "",
+                        "argumentos": [],
+                    })
+
+                resultado = ejecutar_debate(
+                    combinada_ejemplo(), contexto_de(combinada_ejemplo()), transporte=transporte,
+                )
+                gemini = resultado["rondas"][0]["participantes"][0]
+                self.assertTrue(gemini["valido"])
+                self.assertEqual(gemini["modelo"], "gemini-2.5-flash")
+                self.assertEqual(gemini["modelos_intentados"], [
+                    "gemini-flash-latest", "gemini-2.5-flash",
+                ])
+                self.assertEqual(vistos[:2], ["gemini-flash-latest", "gemini-2.5-flash"])
+
+    def test_json_invalido_prueba_el_siguiente_modelo(self):
+        os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI
+        os.environ["GROQ_API_KEY"] = SECRETO_GROQ
+
+        def transporte(proveedor, mensajes):
+            if proveedor["clave"] == "gemini" and proveedor["modelo"] == "gemini-flash-latest":
+                return "razonamiento largo sin el objeto pedido"
+            return json.dumps({
+                "combinada": ["s1"],
+                "razones": {"s1": "dato de la mesa"},
+                "nota_minimos": "",
+                "argumentos": [],
+            })
+
+        resultado = ejecutar_debate(
+            combinada_ejemplo(), contexto_de(combinada_ejemplo()), transporte=transporte,
+        )
+        gemini = resultado["rondas"][0]["participantes"][0]
+        self.assertTrue(gemini["valido"])
+        self.assertEqual(gemini["modelo"], "gemini-2.5-flash")
+        self.assertEqual(gemini["combinada"], ["s1"])
+
+    def test_extrae_el_ultimo_json(self):
+        texto = (
+            "Razono {esto no cierra\n"
+            "y sigo.\n"
+            + json.dumps({
+                "combinada": ["s1"],
+                "razones": {"s1": "dato de la mesa"},
+                "nota_minimos": "",
+                "argumentos": [],
+            })
+            + "\ntexto de más {\"nota\": 1}"
+        )
+        datos = interpretar_respuesta(texto, {"s1"})
+        self.assertEqual(datos["combinada"], ["s1"])
+
+    def test_prompt_compacto_sin_ficha_cruda(self):
+        combinada = {"selecciones": []}
+        for n in range(20):
+            combinada["selecciones"].append({
+                "deporte": "Fútbol",
+                "evento": f"Equipo {n} vs Rival {n}",
+                "fecha": "2026-12-20",
+                "mercado": "1X2",
+                "seleccion": f"Equipo {n}",
+                "cuota": 1.5,
+            })
+        datos = {}
+        fuente = "https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/teams/123/schedule"
+        for i in range(20):
+            datos[i] = {
+                "fuente": fuente,
+                "aciertos": [True, False, True, True, False, True, True, True, False, True] * 2,
+                "enfrentamientos": [True, False, True],
+            }
+        contexto = contexto_de(combinada)
+        contexto["datos"] = datos
+        catalogo = preparar_catalogo(combinada, contexto)
+        mensajes = _mensajes(_proveedores()[0], 1, catalogo, contexto, None, [])
+        texto = mensajes[0]["content"] + "\n" + mensajes[1]["content"]
+        self.assertNotIn("site.api.espn.com", texto)
+        self.assertNotIn(fuente, texto)
+        self.assertIn("10/15", texto)
+        self.assertLess(len(texto), 12000)
+
+    def test_peticion_gemini_nativa_y_topes(self):
+        os.environ["GEMINI_API_KEY"] = "AQ.test-key-12345678"
+        os.environ["GROQ_API_KEY"] = SECRETO_GROQ
+        os.environ["OPENROUTER_API_KEY"] = "or-test-SECRET-xyz"
+        proveedores = {p["clave"]: p for p in _proveedores()}
+        gemini = dict(proveedores["gemini"])
+        gemini["modelo"] = "gemini-flash-latest"
+        url, cabeceras, cuerpo = construir_peticion(gemini, [
+            {"role": "system", "content": "sistema"},
+            {"role": "user", "content": "usuario"},
+        ])
+        self.assertTrue(url.endswith("/models/gemini-flash-latest:generateContent"))
+        self.assertNotIn("openai", url)
+        self.assertNotIn("AQ.test-key-12345678", url)
+        self.assertEqual(cabeceras["X-goog-api-key"], "AQ.test-key-12345678")
+        self.assertNotIn("Authorization", cabeceras)
+        self.assertEqual(cuerpo["generationConfig"]["responseMimeType"], "application/json")
+        self.assertEqual(cuerpo["generationConfig"]["maxOutputTokens"], 1500)
+        self.assertEqual(cuerpo["contents"], [{"parts": [{"text": "usuario"}]}])
+        self.assertEqual(cuerpo["systemInstruction"], {"parts": [{"text": "sistema"}]})
+
+        groq = dict(proveedores["groq"])
+        groq["modelo"] = groq["modelos"][0]
+        _, _, cuerpo_groq = construir_peticion(groq, [])
+        self.assertEqual(cuerpo_groq["max_completion_tokens"], 1500)
+        self.assertEqual(cuerpo_groq["response_format"], {"type": "json_object"})
+
+        router = dict(proveedores["openrouter"])
+        router["modelo"] = router["modelos"][0]
+        _, _, cuerpo_router = construir_peticion(router, [])
+        self.assertEqual(cuerpo_router["max_tokens"], 4000)
+        self.assertEqual(cuerpo_router["response_format"], {"type": "json_object"})
+        self.assertEqual(cuerpo_router["reasoning"]["exclude"], True)
+        self.assertEqual(cuerpo_router["reasoning"]["effort"], "low")
+
+        texto = texto_de_gemini({
+            "candidates": [{"content": {"parts": [{"text": "{\"combinada\":[\"s1\"]}"}, {"thought": True}]}}],
+        })
+        self.assertIn("combinada", texto)
+
+    def test_ruta_de_la_combinada(self):
+        os.environ["COMBINADA_ENTRADA"] = "entrada/otra.json"
+        self.assertEqual(ruta_entrada([]).as_posix(), "entrada/otra.json")
+        self.assertEqual(ruta_entrada(["carpeta/mia.json"]).as_posix(), "carpeta/mia.json")
+        os.environ.pop("COMBINADA_ENTRADA", None)
+        self.assertEqual(ruta_entrada([]), config.ARCHIVO_ENTRADA)
 
     def test_interruptor_apagado(self):
         config.USAR_DEBATE_IA = False

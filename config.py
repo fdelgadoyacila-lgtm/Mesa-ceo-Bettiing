@@ -66,10 +66,13 @@ CUOTA_NORMAL_MAX = 12
 # Con 12 se prueban 4096 combinaciones, más un añadido del resto.
 BUSQUEDA_NORMAL_CANDIDATOS = 12
 
-# Segundos de espera de cada llamada y pausa antes del único reintento.
+# Segundos de espera de cada llamada y pausa antes del reintento de un 429 o 5xx.
 TIMEOUT_DEBATE = 60
 ESPERA_REINTENTO_DEBATE = 3
-MAX_TOKENS_DEBATE = 2500
+# Tope de salida. Groq cuenta este tope en la cuota; 1500 cabe en el tramo gratuito.
+MAX_TOKENS_DEBATE = 1500
+# OpenRouter puede gastar la salida en razonar antes del JSON.
+MAX_TOKENS_OPENROUTER = 4000
 TEMPERATURA_DEBATE = 0.3
 
 # Nombres de las variables de entorno. El valor no se escribe aquí ni en los informes.
@@ -77,12 +80,15 @@ CLAVE_ENV_GEMINI = "GEMINI_API_KEY"
 CLAVE_ENV_GROQ = "GROQ_API_KEY"
 CLAVE_ENV_OPENROUTER = "OPENROUTER_API_KEY"
 
-URL_GEMINI = "https://generativelanguage.googleapis.com/v1beta/openai/"
+# Gemini usa el endpoint nativo (generateContent). Las claves que empiezan por AQ.
+# no entran por la ruta compatible con OpenAI: ahí responden 404.
+URL_GEMINI = "https://generativelanguage.googleapis.com/v1beta"
 URL_GROQ = "https://api.groq.com/openai/v1"
 URL_OPENROUTER = "https://openrouter.ai/api/v1"
 
-# Lista de modelos por proveedor. Si el primero responde 429 o 5xx (por ejemplo
-# un 503 de "high demand"), se reintenta una vez y después se prueba el siguiente.
+# Lista de modelos por proveedor. Un 429 o un 5xx se reintenta una vez y sigue
+# el siguiente. Un 400, 404, 413 u otro 4xx (salvo 401 y 403) pasa al siguiente
+# sin reintentar el mismo. 401 y 403 saltan el proveedor.
 MODELOS_GEMINI = [
     "gemini-flash-latest",
     "gemini-2.5-flash",

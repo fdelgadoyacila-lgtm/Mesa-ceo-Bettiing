@@ -29,7 +29,10 @@ Desde la carpeta del proyecto:
 
 ```bash
 python main.py
+python main.py entrada/combinada.json
 ```
+
+La ruta también puede ir en `COMBINADA_ENTRADA`. El argumento de la línea de comandos gana.
 
 En Windows, con el lanzador de Python:
 
@@ -71,7 +74,11 @@ Si falta la clave de un modelo, ese modelo y su rol no entran y se anota. Si hay
 
 Los modelos solo pueden usar los datos que ya calculó el programa. Una respuesta que no es JSON, o un id que no está en la entrada, no se toma como opinión.
 
-Tiempos en `config.py`: `TIMEOUT_DEBATE` (segundos de cada llamada) y `ESPERA_REINTENTO_DEBATE` (pausa antes del único reintento). Si la respuesta es 429 o un 5xx —por ejemplo un 503 de “model is currently experiencing high demand”— se reintenta ese modelo una vez y, si sigue fallando, se prueba el siguiente de `MODELOS_GEMINI`, `MODELOS_GROQ` o `MODELOS_OPENROUTER`. El informe y la consola dicen qué modelo respondió. Si ninguno responde, ese proveedor se salta en esa ronda. Otro error HTTP se reintenta una vez y se salta el proveedor, sin gastar el resto de la lista.
+El prompt es corto: una línea por selección (id, deporte, partido, pick, cuota, probabilidad, valor y una forma del tipo `9/15 WWWWL`), sin la ficha cruda de ESPN. Así la llamada cabe en el tramo gratuito de Groq.
+
+Gemini no usa la ruta compatible con OpenAI. Llama a `POST /v1beta/models/{modelo}:generateContent` con la cabecera `X-goog-api-key`. Las claves que empiezan por `AQ.` funcionan ahí. Pide JSON (`responseMimeType`) y lee `candidates[0].content.parts[].text`.
+
+Tiempos en `config.py`: `TIMEOUT_DEBATE` y `ESPERA_REINTENTO_DEBATE`. Un 429 o un 5xx (un 503 de demanda alta) se reintenta una vez y, si sigue, pasa al siguiente modelo. Un 400, 404, 413 u otro 4xx pasa al siguiente sin reintentar ese modelo. Un 401 o un 403 salta el proveedor. Si la respuesta no trae el JSON de la combinada, también se prueba el siguiente. La salida va topeada a `MAX_TOKENS_DEBATE` (1500); OpenRouter usa `MAX_TOKENS_OPENROUTER` (4000), pide `response_format` JSON y baja el razonamiento (`effort: low`, `exclude: true`). El informe dice qué modelo respondió.
 
 ### Probar el debate sin claves
 

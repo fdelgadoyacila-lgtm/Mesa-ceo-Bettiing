@@ -8,6 +8,7 @@ import json
 import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import config
@@ -45,6 +46,8 @@ def _proveedores():
             "modelos": _lista_modelos(config.MODELOS_GEMINI),
             "variable_clave": config.CLAVE_ENV_GEMINI,
             "temperatura": config.TEMPERATURA_DEBATE,
+            "max_tokens": config.MAX_TOKENS_DEBATE,
+            "nativo": True,
         },
         {
             "clave": "groq",
@@ -53,6 +56,8 @@ def _proveedores():
             "modelos": _lista_modelos(config.MODELOS_GROQ),
             "variable_clave": config.CLAVE_ENV_GROQ,
             "temperatura": None,  # el modelo de razonamiento usa la suya
+            "max_tokens": config.MAX_TOKENS_DEBATE,
+            "json_object": True,
         },
         {
             "clave": "openrouter",
@@ -61,6 +66,9 @@ def _proveedores():
             "modelos": _lista_modelos(config.MODELOS_OPENROUTER),
             "variable_clave": config.CLAVE_ENV_OPENROUTER,
             "temperatura": config.TEMPERATURA_DEBATE,
+            "max_tokens": config.MAX_TOKENS_OPENROUTER,
+            "json_object": True,
+            "reasoning": {"effort": "low", "exclude": True},
         },
     ]
 
@@ -162,29 +170,22 @@ def preparar_catalogo(combinada, contexto):
             "cuota": float(cuota) if isinstance(cuota, (int, float)) and not isinstance(cuota, bool) else None,
             "probabilidad_estimada": prob,
             "valor_modelador": valor,
-            "datos": _datos_prompt(datos.get(i)),
+            "datos": datos.get(i) if isinstance(datos.get(i), dict) else None,
             "original": sel,
         })
     return catalogo
 
 
-def _datos_prompt(datos):
-    if not isinstance(datos, dict) or not datos:
-        return None
-    aciertos = datos.get("aciertos")
-    h2h = datos.get("enfrentamientos")
-    recortado = False
-    if isinstance(aciertos, list) and len(aciertos) > 30:
-        aciertos = aciertos[:30]
-        recortado = True
-    else:
-        aciertos = aciertos if isinstance(aciertos, list) else []
-    return {
-        "fuente": datos.get("fuente") or "",
-        "aciertos": aciertos,
-        "enfrentamientos": h2h if isinstance(h2h, list) else [],
-        "recortado": recortado,
-    }
+def _forma(datos):
+    """Una cadena corta. No manda la lista cruda ni la URL de la fuente."""
+    if not isinstance(datos, dict):
+        return "sin dato"
+    aciertos = [a for a in (datos.get("aciertos") or []) if isinstance(a, bool)]
+    if not aciertos:
+        return "sin dato"
+    muestra = aciertos[:15]
+    letras = "".join("W" if a else "L" for a in muestra[:8])
+    return f"{sum(muestra)}/{len(muestra)} {letras}"
 
 
 def _opinion_a_dict(op):
@@ -196,43 +197,49 @@ def _opinion_a_dict(op):
     return None
 
 
-def _bloque_datos(catalogo, contexto):
-    selecciones = []
-    for s in catalogo:
-        selecciones.append({
-            "id": s["id"],
-            "deporte": s["deporte"],
-            "partido": s["evento"],
-            "fecha": s["fecha"],
-            "mercado": s["mercado"],
-            "pick": s["seleccion"],
-            "cuota": s["cuota"],
-            "probabilidad_estimada": s["probabilidad_estimada"],
-            "valor_modelador": s["valor_modelador"],
-            "datos_verificados": s["datos"],
-        })
+def _linea_seleccion(s):
+    prob = s.get("probabilidad_estimada")
+    valor = s.get("valor_modelador")
+    cuota = s.get("cuota")
+    p = f"{prob:.0%}" if isinstance(prob, (int, float)) and not isinstance(prob, bool) else "-"
+    v = f"{valor:+.0%}" if isinstance(valor, (int, float)) and not isinstance(valor, bool) else "-"
+    c = f"{cuota:.2f}" if isinstance(cuota, (int, float)) and not isinstance(cuota, bool) else "-"
+    partido = _corto(s.get("evento") or "", 80)
+    pick = _corto(s.get("seleccion") or "", 40)
+    return f"{s['id']} | {s.get('deporte') or ''} | {partido} | {pick} | {c} | p={p} | v={v} | {_forma(s.get('datos'))}"
 
+
+def _texto_mesa(catalogo, contexto):
+    lineas = [
+        "Selecciones (id | deporte | partido | pick | cuota | prob | valor | forma):",
+    ]
+    lineas.extend(_linea_seleccion(s) for s in catalogo)
     opiniones = []
     for op in contexto.get("opiniones") or []:
         d = _opinion_a_dict(op)
         if not d:
             continue
-        opiniones.append({
-            "nombre": d.get("nombre"),
-            "resumen": d.get("resumen"),
-            "notas": d.get("notas") or [],
-            "advertencias": d.get("advertencias") or [],
-            "estimado": bool(d.get("estimado")),
-        })
-
-    monte_carlo = {
-        "simulaciones": config.SIMULACIONES,
-        "cuota_total": contexto.get("cuota_total"),
-        "prob_combinada_estimada": contexto.get("prob_combinada"),
-        "valor_esperado_estimado": contexto.get("valor_esperado"),
-        "veredicto_jefe": contexto.get("veredicto"),
-    }
-    return selecciones, opiniones, monte_carlo
+        opiniones.append(f"{d.get('nombre')}: {_corto(d.get('resumen') or '', 140)}")
+    if opiniones:
+        lineas.append("Mesa: " + " | ".join(opiniones[:12]))
+    cuota = contexto.get("cuota_total")
+    prob = contexto.get("prob_combinada")
+    ve = contexto.get("valor_esperado")
+    bits = []
+    if isinstance(cuota, (int, float)) and not isinstance(cuota, bool):
+        bits.append(f"cuota {cuota:.2f}")
+    if isinstance(prob, (int, float)) and not isinstance(prob, bool):
+        bits.append(f"p {prob:.2%}")
+    if isinstance(ve, (int, float)) and not isinstance(ve, bool):
+        bits.append(f"valor {ve:+.2%}")
+    if contexto.get("veredicto"):
+        bits.append(f"jefe {contexto['veredicto']}")
+    if bits:
+        lineas.append("Monte Carlo: " + ", ".join(bits))
+    nota = _nota_disponibles(catalogo)
+    if nota:
+        lineas.append(nota)
+    return "\n".join(lineas)
 
 
 def _nota_disponibles(catalogo):
@@ -258,53 +265,50 @@ def _palabra_selecciones(n):
     return "selección" if n == 1 else "selecciones"
 
 
+def _texto_propuesta(p):
+    if not isinstance(p, dict) or not p.get("respondio"):
+        nombre = (p or {}).get("modelo") or "modelo"
+        rol = (p or {}).get("rol") or ""
+        return f"- {nombre} ({rol}): no entregó combinada válida"
+    ids = ", ".join(p.get("combinada") or []) or "(vacía)"
+    razones = p.get("razones") or {}
+    extras = []
+    for ident in (p.get("combinada") or [])[:6]:
+        if ident in razones:
+            extras.append(f"{ident}: {_corto(razones[ident], 60)}")
+    linea = f"- {p.get('modelo')} ({p.get('rol')}): {ids}"
+    if extras:
+        linea += " | " + " ; ".join(extras)
+    return linea
+
+
 def _mensajes(proveedor, ronda, catalogo, contexto, propia, ajenas):
     rol = _rol(proveedor["clave"])
-    selecciones, opiniones, monte_carlo = _bloque_datos(catalogo, contexto)
-    nota = _nota_disponibles(catalogo)
     sistema = (
-        f"Eres {rol['nombre']} en {config.NOMBRE_MESA}, una mesa de análisis deportivo.\n"
-        "Esto es una simulación. No pidas ni coloques apuestas y no hables de dinero real.\n"
+        f"Eres {rol['nombre']} en {config.NOMBRE_MESA}. Simulación: no apuestes.\n"
         f"{rol['enfoque']}\n"
-        "Reglas estrictas:\n"
-        "- Usa únicamente los datos del mensaje. No inventes estadísticas, lesiones, "
-        "resultados, fuentes ni cuotas.\n"
-        "- Si un dato no está, di que no está. No lo completes.\n"
-        "- Responde en español.\n"
-        "- Responde solo con un objeto JSON válido, sin markdown y sin texto alrededor.\n"
-        "- La combinada es una lista de id que existen en las selecciones de entrada.\n"
-        f"- Debe incluir al menos {config.MIN_FUTBOL} selecciones de fútbol y "
-        f"{config.MIN_BASQUET} de básquet. Si hay menos en la entrada, incluye todas "
-        "las de ese deporte y explícalo en nota_minimos.\n"
-        "- Analizas toda la combinada, no solo el deporte de tu rol.\n"
-        "- En la ronda 2 argumentas desde tu rol: de acuerdo o en desacuerdo con picks "
-        "concretos. Si tu rol solo advierte, adviertes y aun así entregas la combinada; no vetas.\n"
+        "Usa solo los datos del mensaje. No inventes estadísticas, fuentes ni cuotas.\n"
+        "Responde en español, solo con un objeto JSON, sin markdown.\n"
+        f"Mínimo {config.MIN_FUTBOL} de fútbol y {config.MIN_BASQUET} de básquet; "
+        "si hay menos, incluye todas y dilo en nota_minimos.\n"
+        "Analizas toda la combinada. En la ronda 2 argumenta desde tu rol "
+        "(de_acuerdo o en_desacuerdo). Si solo adviertes, no vetas.\n"
         'Esquema: {"combinada":["id"],"razones":{"id":"motivo breve"},'
-        '"nota_minimos":"","argumentos":[{"id":"id","postura":"de_acuerdo","motivo":"..."}]}\n'
-        'postura solo puede ser "de_acuerdo" o "en_desacuerdo". En la ronda 1, argumentos va vacío.'
+        '"nota_minimos":"","argumentos":[{"id":"id","postura":"de_acuerdo","motivo":"..."}]}'
     )
-    datos = {
-        "selecciones": selecciones,
-        "opiniones_de_la_mesa": opiniones,
-        "modelador_monte_carlo": monte_carlo,
-        "nota_de_minimos": nota,
-    }
+    mesa = _texto_mesa(catalogo, contexto)
     if ronda == 1:
-        usuario = (
-            "RONDA 1. Propón tu combinada por tu cuenta, sin ver a los demás.\n"
-            + json.dumps(datos, ensure_ascii=False)
-        )
+        usuario = "RONDA 1. Propón tu combinada sin ver a los demás.\n" + mesa
     else:
+        otras = "\n".join(_texto_propuesta(p) for p in (ajenas or [])) or "- nadie más respondió"
         usuario = (
-            "RONDA 2. Ya viste las combinadas de los otros. Argumenta desde tu rol "
-            f"({rol['nombre']}) y devuelve tu combinada revisada.\n"
-            "Tu propuesta de la ronda 1 y las de los demás son las únicas opiniones "
-            "de modelos que existen. No inventes lo que no esté escrito.\n"
-            + json.dumps({
-                "datos": datos,
-                "tu_ronda_1": propia,
-                "otras_ronda_1": ajenas,
-            }, ensure_ascii=False)
+            "RONDA 2. Argumenta desde tu rol "
+            f"({rol['nombre']}) y devuelve la combinada revisada.\n"
+            + mesa
+            + "\nTu ronda 1:\n"
+            + _texto_propuesta(propia)
+            + "\nOtros:\n"
+            + otras
         )
     return [
         {"role": "system", "content": sistema},
@@ -390,24 +394,30 @@ def _postura(valor):
 
 
 def _extraer_json(texto):
+    """El último objeto JSON válido. Si hay varios, el último que trae combinada."""
     if not isinstance(texto, str):
         return None
     limpio = texto.strip()
     if limpio.startswith("```"):
         lineas = [ln for ln in limpio.splitlines() if not ln.strip().startswith("```")]
         limpio = "\n".join(lineas).strip()
-    try:
-        return json.loads(limpio)
-    except json.JSONDecodeError:
-        pass
-    inicio = limpio.find("{")
-    fin = limpio.rfind("}")
-    if inicio >= 0 and fin > inicio:
+    decoder = json.JSONDecoder()
+    objetos = []
+    for i, ch in enumerate(limpio):
+        if ch != "{":
+            continue
         try:
-            return json.loads(limpio[inicio:fin + 1])
+            obj, _ = decoder.raw_decode(limpio[i:])
         except json.JSONDecodeError:
-            return None
-    return None
+            continue
+        if isinstance(obj, dict):
+            objetos.append(obj)
+    if not objetos:
+        return None
+    con_combinada = [obj for obj in objetos if isinstance(obj.get("combinada"), list)]
+    if con_combinada:
+        return con_combinada[-1]
+    return objetos[-1]
 
 
 def texto_de_chat(payload):
@@ -447,29 +457,99 @@ def _texto_contenido(contenido):
     return ""
 
 
-def transporte_http(proveedor, mensajes):
-    clave = _clave_env(proveedor)
-    url = proveedor["base_url"].rstrip("/") + "/chat/completions"
-    cuerpo = {"model": proveedor.get("modelo") or _lista_modelos(proveedor.get("modelos"))[0], "messages": mensajes}
-    if proveedor["clave"] == "groq":
-        cuerpo["max_completion_tokens"] = config.MAX_TOKENS_DEBATE
-    else:
-        cuerpo["max_tokens"] = config.MAX_TOKENS_DEBATE
+def _partir_mensajes(mensajes):
+    sistema = []
+    usuario = []
+    for mensaje in mensajes or []:
+        if not isinstance(mensaje, dict):
+            continue
+        texto = mensaje.get("content") or ""
+        if mensaje.get("role") == "system":
+            sistema.append(texto)
+        else:
+            usuario.append(texto)
+    return "\n".join(sistema).strip(), "\n".join(usuario).strip()
+
+
+def construir_peticion(proveedor, mensajes):
+    """URL, cabeceras y cuerpo. La clave va en la cabecera, nunca en la URL."""
+    clave_api = _clave_env(proveedor)
+    modelo = proveedor.get("modelo") or (_lista_modelos(proveedor.get("modelos")) or [""])[0]
+    tope = proveedor.get("max_tokens") or config.MAX_TOKENS_DEBATE
+    if proveedor.get("nativo") or proveedor.get("clave") == "gemini":
+        base = (proveedor.get("base_url") or config.URL_GEMINI).rstrip("/")
+        url = base + "/models/" + urllib.parse.quote(modelo, safe="") + ":generateContent"
+        sistema, usuario = _partir_mensajes(mensajes)
+        cuerpo = {
+            "contents": [{"parts": [{"text": usuario}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "maxOutputTokens": tope,
+            },
+        }
+        if sistema:
+            cuerpo["systemInstruction"] = {"parts": [{"text": sistema}]}
         if proveedor.get("temperatura") is not None:
-            cuerpo["temperature"] = proveedor["temperatura"]
-    data = json.dumps(cuerpo).encode("utf-8")
+            cuerpo["generationConfig"]["temperature"] = proveedor["temperatura"]
+        cabeceras = {
+            "X-goog-api-key": clave_api,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "MesaCEOBetting/1.0",
+        }
+        return url, cabeceras, cuerpo
+
+    url = proveedor["base_url"].rstrip("/") + "/chat/completions"
+    cuerpo = {"model": modelo, "messages": mensajes}
+    if proveedor.get("clave") == "groq":
+        cuerpo["max_completion_tokens"] = tope
+    else:
+        cuerpo["max_tokens"] = tope
+    if proveedor.get("temperatura") is not None:
+        cuerpo["temperature"] = proveedor["temperatura"]
+    if proveedor.get("json_object"):
+        cuerpo["response_format"] = {"type": "json_object"}
+    if proveedor.get("reasoning"):
+        cuerpo["reasoning"] = proveedor["reasoning"]
     cabeceras = {
-        "Authorization": "Bearer " + clave,
+        "Authorization": "Bearer " + clave_api,
         "Content-Type": "application/json",
         "Accept": "application/json",
         "User-Agent": "MesaCEOBetting/1.0",
     }
-    if proveedor["clave"] == "openrouter":
+    if proveedor.get("clave") == "openrouter":
         cabeceras["HTTP-Referer"] = "https://github.com/Mesa-ceo-Bettiing"
         cabeceras["X-Title"] = "Mesa CEO Betting"
+    return url, cabeceras, cuerpo
+
+
+def texto_de_gemini(payload):
+    if not isinstance(payload, dict):
+        return ""
+    candidates = payload.get("candidates")
+    if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+        return ""
+    content = candidates[0].get("content")
+    if not isinstance(content, dict):
+        return ""
+    partes = content.get("parts")
+    if not isinstance(partes, list):
+        return ""
+    textos = []
+    for parte in partes:
+        if isinstance(parte, dict) and isinstance(parte.get("text"), str):
+            textos.append(parte["text"])
+    return "\n".join(textos)
+
+
+def transporte_http(proveedor, mensajes):
+    url, cabeceras, cuerpo = construir_peticion(proveedor, mensajes)
+    data = json.dumps(cuerpo).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=cabeceras, method="POST")
     with urllib.request.urlopen(req, timeout=config.TIMEOUT_DEBATE) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
+    if proveedor.get("nativo") or proveedor.get("clave") == "gemini":
+        return texto_de_gemini(payload)
     return texto_de_chat(payload)
 
 
@@ -795,7 +875,9 @@ def ejecutar_debate(combinada, contexto, transporte=None):
     llamadas = [0]
 
     def pedir(proveedor, mensajes):
-        return _pedir_con_respaldo(proveedor, mensajes, transporte, espera, llamadas)
+        return _pedir_con_respaldo(
+            proveedor, mensajes, transporte, espera, llamadas, ids_validos,
+        )
 
     ronda1 = _ronda(1, disponibles, catalogo, contexto, {}, ids_validos, pedir)
     propias = {p["clave"]: _resumen_para_otros(p) for p in ronda1}
@@ -884,57 +966,58 @@ def _es_sobrecarga(codigo):
     return codigo == 429 or codigo >= 500
 
 
-def _pedir_con_respaldo(proveedor, mensajes, transporte, espera, llamadas):
-    """Prueba cada modelo. En 429 o 5xx reintenta una vez y pasa al siguiente."""
+def _pedir_con_respaldo(proveedor, mensajes, transporte, espera, llamadas, ids_validos=None):
+    """Cada modelo se prueba en orden.
+
+    401 y 403 saltan el proveedor. 429 y 5xx se reintentan una vez y siguen.
+    El resto de los 4xx (400, 404, 413, …) pasa al siguiente sin reintentar.
+    Si el texto no trae el JSON de la combinada, también sigue el siguiente.
+    """
     modelos = _lista_modelos(proveedor.get("modelos") or proveedor.get("modelo"))
     intentados = []
     ultimo = "sin modelos configurados" if not modelos else "sin respuesta"
 
     for modelo in modelos:
-        for intento in (1, 2):
+        intento = 0
+        while intento < 2:
+            intento += 1
             llamadas[0] += 1
             intentados.append(modelo)
             copia = dict(proveedor)
             copia["modelo"] = modelo
-            pasar_al_siguiente = False
             try:
                 texto = transporte(copia, mensajes)
-                if isinstance(texto, str) and texto.strip():
-                    return {
-                        "ok": True,
-                        "texto": texto,
-                        "modelo": modelo,
-                        "intentados": intentados,
-                    }
-                ultimo = "respuesta vacía"
-                pasar_al_siguiente = True
             except urllib.error.HTTPError as e:
                 try:
                     e.read()
                 except OSError:
                     pass
                 ultimo = f"HTTP {e.code}"
-                if _es_sobrecarga(e.code):
-                    pasar_al_siguiente = True
-                elif intento == 1:
+                if e.code in (401, 403):
+                    return _fallo(ultimo, intentados)
+                if _es_sobrecarga(e.code) and intento == 1:
                     time.sleep(espera)
                     continue
-                else:
-                    return _fallo(ultimo, intentados)
-            except ValueError:
-                ultimo = "respuesta inválida"
-                pasar_al_siguiente = True
-            except (urllib.error.URLError, TimeoutError, OSError):
+                break
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError):
                 ultimo = "error de red"
                 if intento == 1:
                     time.sleep(espera)
                     continue
-                return _fallo(ultimo, intentados)
+                break
 
-            if intento == 1 and pasar_al_siguiente:
-                time.sleep(espera)
-                continue
-            break
+            if not isinstance(texto, str) or not texto.strip():
+                ultimo = "respuesta vacía"
+                break
+            if ids_validos is not None and interpretar_respuesta(texto, ids_validos) is None:
+                ultimo = "JSON inválido"
+                break
+            return {
+                "ok": True,
+                "texto": texto,
+                "modelo": modelo,
+                "intentados": intentados,
+            }
 
     return _fallo(ultimo, intentados)
 

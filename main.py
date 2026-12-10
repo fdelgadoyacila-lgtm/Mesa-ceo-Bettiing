@@ -1,6 +1,8 @@
 import json
+import os
 import sys
 from datetime import datetime
+from pathlib import Path
 
 from config import (ARCHIVO_ENTRADA, ARCHIVO_HISTORIAL, CARPETA_INFORMES, ESPECIALISTAS,
                     NOMBRE_MESA, STAKE_SIMULADO, USAR_DEBATE_IA, USAR_ESPN, ZONA_HORARIA)
@@ -13,12 +15,26 @@ from utilidades import a_fecha, a_numero
 CAMPOS = ["deporte", "evento", "fecha", "mercado", "seleccion", "cuota"]
 
 
-def cargar_combinada():
-    if not ARCHIVO_ENTRADA.exists():
-        print(f"\nNo existe {ARCHIVO_ENTRADA}.")
+def ruta_entrada(argv=None):
+    """CLI, luego COMBINADA_ENTRADA, luego el archivo del proyecto."""
+    if argv is None:
+        argv = sys.argv[1:]
+    for arg in argv:
+        if arg and not arg.startswith("-"):
+            return Path(arg)
+    entorno = os.environ.get("COMBINADA_ENTRADA", "").strip()
+    if entorno:
+        return Path(entorno)
+    return ARCHIVO_ENTRADA
+
+
+def cargar_combinada(ruta=None):
+    ruta = ruta or ruta_entrada()
+    if not ruta.exists():
+        print(f"\nNo existe {ruta}.")
         return None
     try:
-        return json.loads(ARCHIVO_ENTRADA.read_text(encoding="utf-8"))
+        return json.loads(ruta.read_text(encoding="utf-8"))
     except json.JSONDecodeError as e:
         print(f"El JSON está mal escrito (línea {e.lineno}, columna {e.colno}): {e.msg}")
     except OSError as e:
