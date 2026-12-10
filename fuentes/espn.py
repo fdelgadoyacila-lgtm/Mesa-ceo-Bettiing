@@ -8,6 +8,7 @@ import json
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
@@ -27,6 +28,9 @@ LIGAS_FUTBOL = (
     "tur.1", "den.1", "gre.1", "uefa.champions", "uefa.europa", "uefa.europa.conf",
 )
 LIGAS_BALONCESTO = ("nba", "mens-college-basketball")
+LIGAS_TENIS = ("atp", "wta")
+MESES_TENIS = 12
+_BUSCADOR = "https://site.api.espn.com/apis/common/v3/search"
 
 # Palabras de club que no distinguen al equipo ("FC Porto" y "Porto").
 _PALABRAS_CLUB = {
@@ -67,6 +71,8 @@ def completar_desde_espn(selecciones, datos):
 def ficha_seleccion(sel):
     """Devuelve (ficha, motivo). Motivo vacío si el deporte no se consulta en ESPN."""
     deporte = deporte_canonico(sel.get("deporte"))
+    if deporte == "tenis":
+        return ficha_tenis(sel)
     if deporte not in {"futbol", "baloncesto"}:
         return None, None
 
@@ -123,6 +129,301 @@ def ficha_seleccion(sel):
         "enfrentamientos": enfrentamientos,
         "origen": "espn",
     }, None
+
+
+def ficha_tenis(sel):
+    """Últimos individuales del jugador en la ATP o la WTA. None si no hay muestra."""
+    tipo = tipo_mercado(sel.get("mercado"))
+    if tipo != "win":
+        return None, "mercado no reconocido; sin datos."
+
+    nombre = _nombre_equipo(sel)
+    if not nombre:
+        return None, "falta el nombre del jugador."
+
+    jugador, liga, estado = resolver_jugador(nombre)
+    if estado == "red":
+        return None, "sin respuesta de ESPN."
+    if estado == "ambiguo":
+        return None, "hay varios jugadores con ese nombre; no se elige ninguno."
+    if jugador is None or liga not in LIGAS_TENIS:
+        return None, "jugador no encontrado."
+
+    player_id = _id_seguro(jugador.get("id"))
+    if not player_id:
+        return None, "identificador de ESPN inválido."
+
+    filas, programados, meses, estado_cal = calendario_tenis(liga, player_id, jugador.get("displayName") or nombre)
+    if estado_cal == "red":
+        return None, "sin respuesta de ESPN."
+    if len(filas) < MIN_PARTIDOS_MUESTRA:
+        return None, f"solo {len(filas)} partidos completos; hacen falta {MIN_PARTIDOS_MUESTRA}."
+
+    aciertos = [cumplio for _, cumplio, _ in filas[:TOPE_RESULTADOS]]
+    rival = _elegir_programado(programados)
+    if rival:
+        enfrentamientos = [cumplio for _, cumplio, rid in filas if rid == rival]
+    else:
+        enfrentamientos = []
+
+    fuente = f"{_BASE}/tennis/{liga}/scoreboard?dates=" + ",".join(meses)
+    return {
+        "evento": sel.get("evento"),
+        "seleccion": sel.get("seleccion"),
+        "fuente": fuente,
+        "aciertos": aciertos,
+        "enfrentamientos": enfrentamientos,
+        "origen": "espn",
+    }, None
+
+
+def resolver_jugador(nombre):
+    """Devuelve (jugador, liga atp|wta, estado). Prefiere el circuito ATP o WTA."""
+    consulta = urllib.parse.urlencode({"query": nombre, "type": "player"})
+    payload = obtener_json(f"{_BUSCADOR}?{consulta}")
+    if payload is None:
+        return None, None, "red"
+    items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return None, None, "no-encontrado"
+
+    candidatos = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        liga = _liga_tenis(item)
+        if liga not in LIGAS_TENIS:
+            continue
+        puntaje = _puntaje_jugador(item, nombre)
+        if puntaje:
+            candidatos.append((puntaje, liga, item))
+
+    if not candidatos:
+        return None, None, "no-encontrado"
+    mejor = max(c[0] for c in candidatos)
+    mejores = [c for c in candidatos if c[0] == mejor]
+    ids = {str(c[2].get("id")) for c in mejores}
+    if len(ids) != 1:
+        return None, None, "ambiguo"
+    _, liga, item = mejores[0]
+    return item, liga, "ok"
+
+
+def calendario_tenis(liga, player_id, nombre):
+    """Partidos jugados (más reciente primero) y cruces aún programados."""
+    vistos = set()
+    filas = []
+    programados = []
+    meses = []
+    respuestas = 0
+    fallos = 0
+    anio, mes = _mes_actual()
+
+    for _ in range(MESES_TENIS):
+        ym = f"{anio:04d}{mes:02d}"
+        anio, mes = _mes_anterior(anio, mes)
+        meses.append(ym)
+        payload = obtener_json(f"{_BASE}/tennis/{liga}/scoreboard?dates={ym}")
+        if payload is None:
+            fallos += 1
+            continue
+        respuestas += 1
+        for fecha, cumplio, rival, clave, es_programado in _partidos_mes(payload, player_id, nombre):
+            if clave in vistos:
+                continue
+            vistos.add(clave)
+            if es_programado:
+                if rival:
+                    programados.append((fecha, rival))
+            elif cumplio is not None:
+                filas.append((fecha, cumplio, rival))
+        if len(filas) >= TOPE_RESULTADOS:
+            break
+
+    filas.sort(key=lambda fila: fila[0], reverse=True)
+    if respuestas == 0 and fallos:
+        return [], [], meses, "red"
+    return filas, programados, meses, "ok"
+
+
+def _liga_tenis(item):
+    for campo in (item.get("league"), item.get("defaultLeagueSlug")):
+        slug = normalizar(campo)
+        if slug in LIGAS_TENIS:
+            return slug
+    for rel in item.get("leagueRelationships") or []:
+        if not isinstance(rel, dict):
+            continue
+        core = rel.get("core") if isinstance(rel.get("core"), dict) else {}
+        slug = normalizar(core.get("slug") or "")
+        if slug in LIGAS_TENIS:
+            return slug
+    return None
+
+
+def _puntaje_jugador(item, consulta):
+    display = _compactar(item.get("displayName"))
+    corto = _compactar(item.get("shortName"))
+    mejor = 0
+    for clave in _claves_consulta(consulta):
+        if not clave:
+            continue
+        if clave == display:
+            mejor = max(mejor, 100)
+        elif clave == corto:
+            mejor = max(mejor, 80)
+        elif display and clave == display.split()[-1] and len(clave) >= 3:
+            mejor = max(mejor, 70)
+    return mejor
+
+
+def _partidos_mes(payload, player_id, nombre):
+    if not isinstance(payload, dict):
+        return
+    buscado = str(player_id)
+    for evento in payload.get("events") or []:
+        if not isinstance(evento, dict):
+            continue
+        for grupo in evento.get("groupings") or []:
+            if not isinstance(grupo, dict):
+                continue
+            for comp in grupo.get("competitions") or []:
+                if not isinstance(comp, dict) or not _es_individual(grupo, comp):
+                    continue
+                rival = _rival_tenis(comp, buscado)
+                if rival is None:
+                    continue
+                clave = str(comp.get("id") or "") or f"{comp.get('date')}|{buscado}|{rival}"
+                fecha = str(comp.get("date") or evento.get("date") or "")
+                estado = _estado_tenis(comp)
+                if "scheduled" in estado:
+                    yield fecha, None, rival, clave, True
+                    continue
+                if not _partido_jugado(estado) or _es_walkover_o_bye(comp, estado):
+                    continue
+                gano = _gano_partido(comp, buscado, nombre)
+                if gano is None:
+                    continue
+                yield fecha, bool(gano), rival, clave, False
+
+
+def _es_individual(grupo, comp):
+    piezas = []
+    agrupacion = grupo.get("grouping") if isinstance(grupo.get("grouping"), dict) else {}
+    piezas.append(normalizar(agrupacion.get("slug")))
+    piezas.append(normalizar(agrupacion.get("displayName")))
+    tipo = comp.get("type") if isinstance(comp.get("type"), dict) else {}
+    piezas.append(normalizar(tipo.get("slug")))
+    piezas.append(normalizar(tipo.get("text")))
+    texto = " ".join(p for p in piezas if p)
+    if "double" in texto or "dobles" in texto or "mixed" in texto:
+        return False
+    return "single" in texto or "individual" in texto
+
+
+def _estado_tenis(comp):
+    estado = comp.get("status") if isinstance(comp.get("status"), dict) else {}
+    tipo = estado.get("type") if isinstance(estado.get("type"), dict) else {}
+    return normalizar(tipo.get("name"))
+
+
+def _partido_jugado(estado):
+    return estado in {"status_final", "status_retired"} or "retired" in estado
+
+
+def _es_walkover_o_bye(comp, estado):
+    if "walkover" in estado or "bye" in estado:
+        return True
+    textos = []
+    for nota in comp.get("notes") or []:
+        if isinstance(nota, dict):
+            textos.append(normalizar(nota.get("text")))
+        elif isinstance(nota, str):
+            textos.append(normalizar(nota))
+    texto = " ".join(t for t in textos if t)
+    if "walkover" in texto or re.search(r"\bw/?o\b", texto) or re.search(r"\bbye\b", texto):
+        return True
+    return False
+
+
+def _rival_tenis(comp, player_id):
+    """Id del rival, o None si el jugador no está en el cruce."""
+    encontrado = False
+    rival = ""
+    for c in comp.get("competitors") or []:
+        if not isinstance(c, dict):
+            continue
+        cid = str(c.get("id") or "")
+        if cid == player_id:
+            encontrado = True
+        elif cid:
+            rival = cid
+    if not encontrado or not rival:
+        return None
+    return rival
+
+
+def _gano_partido(comp, player_id, nombre):
+    propio = None
+    rival_gano = False
+    for c in comp.get("competitors") or []:
+        if not isinstance(c, dict):
+            continue
+        cid = str(c.get("id") or "")
+        gano = c.get("winner")
+        if cid == player_id:
+            if isinstance(gano, bool):
+                propio = gano
+        elif gano is True:
+            rival_gano = True
+    if propio is True:
+        return True
+    if propio is False and rival_gano:
+        return False
+    por_nota = _gano_por_nota(comp, nombre)
+    if por_nota is not None:
+        return por_nota
+    return propio
+
+
+def _gano_por_nota(comp, nombre):
+    """Lee 'X bt Y 6-2 7-6'. True si el jugador es X."""
+    clave = _compactar(nombre)
+    if not clave:
+        return None
+    apellido = clave.split()[-1]
+    for nota in comp.get("notes") or []:
+        texto = nota.get("text") if isinstance(nota, dict) else nota
+        plano = _compactar(texto)
+        if " bt " not in plano:
+            continue
+        izquierda, derecha = plano.split(" bt ", 1)
+        if clave in izquierda or (len(apellido) >= 4 and f" {apellido} " in f" {izquierda} "):
+            return True
+        if clave in derecha or (len(apellido) >= 4 and f" {apellido} " in f" {derecha} "):
+            return False
+    return None
+
+
+def _mes_actual():
+    ahora = datetime.now(timezone.utc)
+    return ahora.year, ahora.month
+
+
+def _mes_anterior(anio, mes):
+    if mes == 1:
+        return anio - 1, 12
+    return anio, mes - 1
+
+
+def _elegir_programado(programados):
+    if not programados:
+        return None
+    umbral = (datetime.now(timezone.utc) - timedelta(hours=8)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    vigentes = [p for p in programados if p[0] >= umbral]
+    grupo = vigentes or programados
+    grupo.sort()
+    return grupo[0][1]
 
 
 def tipo_mercado(mercado):

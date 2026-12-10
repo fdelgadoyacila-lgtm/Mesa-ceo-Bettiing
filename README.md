@@ -14,6 +14,8 @@ Con `USAR_ESPN = True` en `config.py`, antes de los especialistas se consulta el
 - `handicap +1` o `+1`: no perdió por 2 o más.
 - `handicap +2` o `+2`: no perdió por 3 o más.
 
-Fútbol: eng.1, esp.1, ita.1, ger.1, fra.1, ned.1, por.1, tur.1, den.1, gre.1, uefa.champions, uefa.europa y uefa.europa.conf. Baloncesto: NBA y, si no aparece ahí, NCAA masculino. En `deporte` también valen `football`, `soccer`, `basketball` y `NBA`. El tenis no se consulta en ESPN.
+Fútbol: eng.1, esp.1, ita.1, ger.1, fra.1, ned.1, por.1, tur.1, den.1, gre.1, uefa.champions, uefa.europa y uefa.europa.conf. Baloncesto: NBA y, si no aparece ahí, NCAA masculino. En `deporte` también valen `football`, `soccer`, `basketball` y `NBA`.
+
+Tenis: el nombre del jugador se busca en ESPN y se leen los cuadros mensuales de la ATP o la WTA (solo individuales, hasta 12 meses). Un abandono cuenta como partido jugado; un walkover o un bye no. El acierto es que el jugador ganó el partido (`win`, `ML`, `ganador`). Si no hay al menos 10 partidos, la selección queda sin datos.
 
 El nombre tiene que coincidir con el de ESPN (nombre completo, nombre corto, abreviatura de 3 letras o el mismo sin un prefijo de club como FC, SL o AC). Si la primera coincidencia exacta del nombre completo es única, se usa esa y no se sigue buscando. Si varias fichas empatan, no se elige ninguna: conviene el nombre completo (`Benfica`, `Oklahoma City Thunder`) y no una ciudad o un apodo suelto. Esto no coloca apuestas: solo lee resultados para la simulación.
