@@ -60,15 +60,17 @@ Con `USAR_DEBATE_IA = True` en `config.py`, después de los especialistas y del 
 
 El de fútbol y el de básquet miran toda la combinada, no solo su deporte. El escéptico busca picks débiles, riesgos y cuotas que no cuadran con los datos. Solo advierte: no veta.
 
-1. Ronda 1: cada modelo propone su combinada, sin ver a los otros.
-2. Ronda 2: ve las propuestas ajenas, argumenta desde su rol y entrega una combinada revisada.
-3. Ronda 3: el Jefe, en código, cuenta los votos de la ronda 2. Se queda con la mayoría. Si no llega a `MIN_FUTBOL` (12) de fútbol o a `MIN_BASQUET` (7) de básquet, completa con los más votados y, si empatan, con el mejor valor del modelador. Si en la entrada hay menos, entran todas y el informe lo dice.
+1. Ronda 1: cada especialista arma su parlay, con probabilidad conjunta (producto de las p del modelador) de al menos 80 %.
+2. Ronda 2: ve los otros dos parleys y, pick por pick, los apoya o los contradice.
+3. Ronda 3: cada uno entrega su combinada final. El acuerdo se queda con los picks que tienen al menos la mitad de los votos de quienes respondieron. Si el producto de p queda bajo el 80 %, se suelta la p más baja y se anota. No se rellena con picks que nadie respaldó.
+4. Ronda 4: cada rol revisa solo lo suyo (fútbol, básquet o avisos). El escéptico no veta.
+5. Ronda 5: el Jefe (Groq y, si falla, Gemini) dice APRUEBO o NO APRUEBO. Si no aprueba, no se presenta como recomendada.
 
-Esa es la **combinada grande**.
+Esa es la **combinada final**.
 
-La **combinada normal** usa las selecciones de la entrada, de cualquier deporte. Se ordenan por los votos de la ronda 2 y, a igualdad, por el valor del modelador (si no hay valor, por la probabilidad). Se prueban las combinaciones de las 12 más prioritarias (`BUSQUEDA_NORMAL_CANDIDATOS`), se les puede sumar una selección del resto y también se acumula en ese orden, hasta que el producto de las cuotas decimales caiga entre `CUOTA_NORMAL_MIN` (10) y `CUOTA_NORMAL_MAX` (12), inclusive. Entre las que entran, gana la de más votos y mejor valor. Si ninguna entra, se dice y se muestra la más cercana.
+La **combinada normal** sale de los picks más votados en la ronda 3. Se busca un producto de cuotas entre `CUOTA_NORMAL_MIN` (10) y `CUOTA_NORMAL_MAX` (12). Si ninguna entra, se dice y se muestra la más cercana.
 
-Sobre la combinada grande y sobre la normal se vuelve a pasar la mesa, con el Monte Carlo y el veredicto del Jefe. Si la primera pasada ya tenía fichas (del archivo o de ESPN), se reutilizan. El resumen sale en la consola y el acta completa (ronda por modelo, con el modelo que respondió) queda en el informe.
+El acta guarda solo respuestas reales y el modelo que las dio.
 
 Si falta la clave de un modelo, ese modelo y su rol no entran y se anota. Si hay menos de dos claves, no hay debate y se conserva el análisis de siempre.
 

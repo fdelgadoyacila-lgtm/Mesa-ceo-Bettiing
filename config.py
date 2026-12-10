@@ -78,10 +78,15 @@ TIMEOUT_DEBATE = TIMEOUT_LLAMADA_IA
 ESPERA_REINTENTO_DEBATE = 3
 # Un 503 del primer modelo de Gemini se reintenta una sola vez, y solo si queda tiempo.
 ESPERA_REINTENTO_GEMINI = 2
-# Presupuesto fijo por etapa. 15 + 65 + 65 deja margen dentro de los 170 s.
-TIEMPO_MAX_ESPN = 15
-TIEMPO_RONDA_1 = 65
-TIEMPO_RONDA_2 = 65
+# Presupuesto fijo por etapa. 12 + 30*4 + 20 = 152, dentro de los 170 s.
+TIEMPO_MAX_ESPN = 12
+TIEMPO_RONDA_1 = 30
+TIEMPO_RONDA_2 = 30
+TIEMPO_RONDA_3 = 30
+TIEMPO_RONDA_4 = 30
+TIEMPO_JEFE = 20
+# Probabilidad conjunta mínima de la combinada acordada (producto de p del modelador).
+PROB_CONJUNTA_MINIMA = 0.80
 TIMEOUT_ESPN = 5
 # Tope de salida. Groq cuenta este tope en la cuota; 1500 cabe en el tramo gratuito.
 MAX_TOKENS_DEBATE = 1500

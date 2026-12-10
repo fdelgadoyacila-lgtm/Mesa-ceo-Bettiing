@@ -163,10 +163,10 @@ def anotar_historial(informe, ruta):
     }
     debate = informe.get("debate") or {}
     if debate.get("activo"):
-        grande = debate.get("combinada_grande") or {}
+        final = debate.get("combinada_final") or {}
         normal = debate.get("combinada_normal") or {}
-        fila["veredicto_grande"] = grande.get("veredicto")
-        fila["cuota_grande"] = grande.get("cuota_total")
+        fila["veredicto_jefe"] = final.get("veredicto_jefe")
+        fila["cuota_final"] = final.get("cuota_total")
         fila["veredicto_normal"] = normal.get("veredicto")
         fila["cuota_normal"] = normal.get("cuota_total")
         fila["normal_en_rango"] = normal.get("en_rango")

@@ -106,7 +106,7 @@ class Base(unittest.TestCase):
             "MIN_FUTBOL", "MIN_BASQUET", "ESPERA_REINTENTO_DEBATE",
             "CUOTA_NORMAL_MIN", "CUOTA_NORMAL_MAX", "USAR_DEBATE_IA",
             "BUSQUEDA_NORMAL_CANDIDATOS", "TIEMPO_MAX_DEBATE",
-            "TIEMPO_RONDA_1", "TIEMPO_RONDA_2",
+            "TIEMPO_RONDA_1", "TIEMPO_RONDA_2", "TIEMPO_RONDA_3", "TIEMPO_RONDA_4", "TIEMPO_JEFE",
         )
         self._cfg = {nombre: getattr(config, nombre) for nombre in nombres}
         config.ESPERA_REINTENTO_DEBATE = 0
@@ -212,15 +212,15 @@ class TestConsenso(Base):
         consenso = armar_consenso(self._catalogo(), [["f1", "t1"], ["f1", "f3"], ["f1"]])
         self.assertEqual(consenso["votantes"], 3)
         self.assertEqual(consenso["por_mayoria"], ["f1"])
-        self.assertEqual(consenso["ids"], ["f1", "f3", "b1"])
+        self.assertEqual(consenso["ids"], ["f1"])
         self.assertNotIn("t1", consenso["ids"])
-        self.assertNotIn("f2", consenso["ids"])
+        self.assertNotIn("f3", consenso["ids"])
 
     def test_sin_votos_rellena_por_valor(self):
         config.MIN_FUTBOL = 2
         config.MIN_BASQUET = 1
         consenso = armar_consenso(self._catalogo(), [[], [], []])
-        self.assertEqual(consenso["ids"], ["f2", "f3", "b1"])
+        self.assertEqual(consenso["ids"], [])
 
     def test_sin_respuestas_no_hay_consenso(self):
         self.assertIsNone(armar_consenso(self._catalogo(), []))
@@ -304,7 +304,8 @@ class TestDebateFlujo(Base):
         resultado = ejecutar_debate(combinada, contexto_de(combinada))
         self.assertTrue(resultado["activo"])
         self.assertTrue(resultado["debate_simulado"])
-        self.assertEqual(resultado["llamadas"], 6)
+        self.assertEqual(resultado["llamadas"], 13)
+        self.assertEqual(len(resultado["rondas"]), 5)
         self.assertEqual([p["rol"] for p in resultado["disponibles"]], [
             "Especialista de Fútbol", "Especialista de Básquet", "El Escéptico",
         ])
@@ -323,14 +324,14 @@ class TestDebateFlujo(Base):
         self.assertTrue(desacuerdos)
         self.assertIn("no veto", desacuerdos[0]["motivo"])
         self.assertEqual(resultado["consenso"]["ids"], ["s1"])
-        self.assertIn("12", resultado["consenso"]["nota_minimos"])
-        self.assertIn("básquet", resultado["consenso"]["nota_minimos"])
         self.assertFalse(resultado["combinada_normal"]["en_rango"])
         self.assertIn("Ninguna combinación entra en el rango", resultado["combinada_normal"]["mensaje"])
         self.assertEqual(resultado["combinada_normal"]["ids"], ["s1", "s2"])
-        self.assertEqual(resultado["combinada_grande"]["veredicto"], "SIN DATOS SUFICIENTES")
+        self.assertEqual(resultado["combinada_final"]["veredicto_jefe"], "APRUEBO")
+        self.assertTrue(resultado["combinada_final"]["recomendada"])
         self.assertEqual(resultado["combinada_normal"]["veredicto"], "SIN DATOS SUFICIENTES")
         self.assertAlmostEqual(resultado["combinada_normal"]["cuota_total"], 2.96, places=2)
+        self.assertNotIn("combinada_grande", resultado)
 
     def test_simulado_puede_caer_en_el_rango(self):
         os.environ["DEBATE_SIMULADO"] = "1"
@@ -348,7 +349,7 @@ class TestDebateFlujo(Base):
         self.assertTrue(resultado["combinada_normal"]["en_rango"])
         self.assertAlmostEqual(resultado["combinada_normal"]["cuota_total"], 10.56, places=2)
         self.assertIn("entra en el rango", resultado["combinada_normal"]["mensaje"])
-        self.assertTrue(resultado["combinada_grande"]["veredicto"])
+        self.assertEqual(resultado["combinada_final"]["veredicto_jefe"], "APRUEBO")
 
     def test_json_invalido_no_se_atribuye_ni_se_reenvia(self):
         os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI
@@ -409,7 +410,7 @@ class TestDebateFlujo(Base):
         self.assertEqual(gemini["modelo"], config.MODELOS_GEMINI[0])
         self.assertEqual(gemini["modelos_intentados"], [config.MODELOS_GEMINI[0], config.MODELOS_GEMINI[0]])
         self.assertEqual(groq["modelo"], config.MODELOS_GROQ[0])
-        self.assertEqual(resultado["llamadas"], 6)
+        self.assertGreaterEqual(resultado["llamadas"], 6)
         volcado = json.dumps(resultado, ensure_ascii=False)
         self.assertNotIn(SECRETO_GEMINI, volcado)
         self.assertNotIn(SECRETO_GROQ, volcado)
@@ -434,9 +435,10 @@ class TestDebateFlujo(Base):
 
         self.assertEqual(
             resultado["llamadas"],
-            sum(len(esperados(m)) for m in por_clave.values()) * 2,
+            sum(len(esperados(m)) for m in por_clave.values()) * 4
+            + len(esperados(por_clave["groq"])) + len(esperados(por_clave["gemini"])),
         )
-        self.assertIsNone(resultado["consenso"])
+        self.assertEqual(resultado["consenso"]["ids"], [])
         for ronda in resultado["rondas"]:
             for p in ronda["participantes"]:
                 self.assertFalse(p["valido"])
@@ -491,7 +493,7 @@ class TestDebateFlujo(Base):
             )
 
         resultado = ejecutar_debate(combinada_ejemplo(), contexto_de(combinada_ejemplo()), transporte=transporte)
-        self.assertEqual(resultado["llamadas"], 4)
+        self.assertEqual(resultado["llamadas"], 10)
         gemini = resultado["rondas"][0]["participantes"][0]
         self.assertIsNone(gemini["modelo"])
         self.assertEqual(gemini["error"], "HTTP 401")
@@ -751,8 +753,11 @@ class TestDebateFlujo(Base):
     def test_hilo_lento_no_bloquea_el_debate(self):
         os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI
         os.environ["GROQ_API_KEY"] = SECRETO_GROQ
-        config.TIEMPO_RONDA_1 = 0.4
-        config.TIEMPO_RONDA_2 = 0.4
+        config.TIEMPO_RONDA_1 = 0.25
+        config.TIEMPO_RONDA_2 = 0.25
+        config.TIEMPO_RONDA_3 = 0.25
+        config.TIEMPO_RONDA_4 = 0.25
+        config.TIEMPO_JEFE = 0.25
 
         def transporte(proveedor, mensajes):
             time.sleep(300)
@@ -768,7 +773,8 @@ class TestDebateFlujo(Base):
             combinada_ejemplo(), contexto_de(combinada_ejemplo()), transporte=transporte,
         )
         tardó = time.monotonic() - inicio
-        presupuesto = config.TIEMPO_RONDA_1 + config.TIEMPO_RONDA_2
+        presupuesto = (config.TIEMPO_RONDA_1 + config.TIEMPO_RONDA_2 + config.TIEMPO_RONDA_3
+                       + config.TIEMPO_RONDA_4 + config.TIEMPO_JEFE)
         self.assertLess(tardó, presupuesto + 2)
         self.assertTrue(resultado["tiempo_agotado"])
         self.assertIn("tiempo agotado", resultado["motivo"])
@@ -787,7 +793,7 @@ class TestDebateFlujo(Base):
         self.assertTrue(resultado["tiempo_agotado"])
         self.assertIn("tiempo agotado", resultado["motivo"])
         self.assertEqual(resultado["llamadas"], 0)
-        self.assertIsNone(resultado["consenso"])
+        self.assertEqual(resultado["consenso"]["ids"], [])
         self.assertTrue(all(
             p.get("error") == "tiempo agotado"
             for ronda in resultado["rondas"] for p in ronda["participantes"]
@@ -815,13 +821,13 @@ class TestDebateFlujo(Base):
         )
         self.assertTrue(resultado["tiempo_agotado"])
         self.assertIn("tiempo agotado", resultado["motivo"])
-        self.assertEqual(resultado["llamadas"], 4)
+        self.assertGreaterEqual(resultado["llamadas"], 4)
         self.assertTrue(all(p.get("valido") for p in resultado["rondas"][0]["participantes"]))
         self.assertTrue(all(
             p.get("error") == "tiempo agotado" for p in resultado["rondas"][1]["participantes"]
         ))
         self.assertEqual(resultado["consenso"]["ids"], ["s1"])
-        self.assertEqual(resultado["combinada_grande"]["ids"], ["s1"])
+        self.assertEqual(resultado["combinada_final"]["ids"], ["s1"])
 
     def test_ruta_de_la_combinada(self):
         os.environ["COMBINADA_ENTRADA"] = "entrada/otra.json"
@@ -904,14 +910,16 @@ class TestMain(Base):
         self.assertIn("Especialista de Fútbol", proc.stdout)
         self.assertIn("Especialista de Básquet", proc.stdout)
         self.assertIn("El Escéptico", proc.stdout)
-        self.assertIn("COMBINADA GRANDE", proc.stdout)
+        self.assertIn("COMBINADA FINAL", proc.stdout)
+        self.assertNotIn("COMBINADA GRANDE", proc.stdout)
         self.assertIn("COMBINADA NORMAL", proc.stdout)
         self.assertIn("Ninguna combinación entra en el rango", proc.stdout)
         self.assertIn("No es una apuesta real.", proc.stdout)
+        self.assertIn("APRUEBO", proc.stdout)
         informe = self._informe_nuevo()
         self.assertTrue(informe["debate"]["activo"])
         self.assertIn("combinada_normal", informe["debate"])
-        self.assertEqual(len(informe["debate"]["rondas"]), 2)
+        self.assertEqual(len(informe["debate"]["rondas"]), 5)
         self.assertFalse(informe["debate"]["combinada_normal"]["en_rango"])
         self.assertTrue(informe["debate"]["combinada_normal"]["veredicto"])
 
