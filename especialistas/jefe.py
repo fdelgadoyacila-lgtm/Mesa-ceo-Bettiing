@@ -15,7 +15,7 @@ class Jefe(Especialista):
             veredicto = "SIN DATOS SUFICIENTES"
             op.notas.append("No hay estimaciones con datos verificables para todas las selecciones.")
         elif ve >= VALOR_ESPERADO_MINIMO:
-            veredicto = "CON VALOR (simulación)"
+            veredicto = "CON VALOR"
         else:
             veredicto = "SIN VALOR"
 

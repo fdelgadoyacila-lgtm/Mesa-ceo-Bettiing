@@ -2,7 +2,7 @@
 
 Sistema de análisis de combinadas deportivas. Lee `entrada/combinada.json`, pasa a los especialistas y al modelador (Monte Carlo) y guarda un informe en `informes/`.
 
-Es una simulación. El programa no apuesta y no mueve dinero.
+El programa no coloca la apuesta ni mueve dinero.
 
 ## Datos automáticos de ESPN
 
@@ -21,7 +21,7 @@ Fútbol: eng.1, esp.1, ita.1, ger.1, fra.1, ned.1, por.1, tur.1, den.1, gre.1, u
 
 Tenis: el nombre del jugador se busca en ESPN y se leen los cuadros mensuales de la ATP o la WTA (solo individuales, hasta 12 meses). Un abandono cuenta como partido jugado; un walkover o un bye no. El acierto es que el jugador ganó el partido (`win`, `ML`, `ganador`). Si no hay al menos 10 partidos, la selección queda sin datos.
 
-El nombre tiene que coincidir con el de ESPN (nombre completo, nombre corto, abreviatura de 3 letras o el mismo sin un prefijo de club como FC, SL o AC). Si la primera coincidencia exacta del nombre completo es única, se usa esa y no se sigue buscando. Si varias fichas empatan, no se elige ninguna: conviene el nombre completo (`Benfica`, `Oklahoma City Thunder`) y no una ciudad o un apodo suelto. Esto no coloca apuestas: solo lee resultados para la simulación.
+El nombre tiene que coincidir con el de ESPN (nombre completo, nombre corto, abreviatura de 3 letras o el mismo sin un prefijo de club como FC, SL o AC). Si la primera coincidencia exacta del nombre completo es única, se usa esa y no se sigue buscando. Si varias fichas empatan, no se elige ninguna: conviene el nombre completo (`Benfica`, `Oklahoma City Thunder`) y no una ciudad o un apodo suelto. Esto no coloca apuestas: solo lee resultados para el análisis.
 
 ## Cómo ejecutarlo
 
@@ -60,11 +60,11 @@ Con `USAR_DEBATE_IA = True` en `config.py`, después de los especialistas y del 
 
 El de fútbol y el de básquet miran toda la combinada, no solo su deporte. El escéptico busca picks débiles, riesgos y cuotas que no cuadran con los datos. Solo advierte: no veta.
 
-1. Ronda 1: cada especialista arma una combinada de varios partidos (mínimo 4, idealmente 5 a 8). Solo entran picks con p del modelador de al menos 80 %. Si en la entrada hay menos de 3 así, el umbral baja a 75 % y luego a 70 %, y el informe lo dice. La probabilidad conjunta y la cuota total se muestran, no filtran.
+1. Ronda 1: cada especialista saca su mejor parte. Un pick sin estimación del modelador se puede elegir; en el informe sale como `sin modelo`.
 2. Ronda 2: ve los otros dos parleys y, pick por pick, los apoya o los contradice.
-3. Ronda 3: cada uno entrega su combinada final. El acuerdo se queda con los picks que tienen al menos la mitad de los votos y p sobre el umbral. Hacen falta al menos 3. Si no llegan, se completan con los de mayor p que tengan al menos un voto en las rondas 1 o 2. No se rellena sin voto y no se deja un solo pick.
-4. Ronda 4: cada rol revisa solo lo suyo (fútbol, básquet o avisos). El escéptico no veta.
-5. Ronda 5: el Jefe (Groq y, si falla, Gemini) dice APRUEBO o NO APRUEBO. Si no aprueba, no se presenta como recomendada.
+3. Ronda 3: arman la combinada entre todos, pase lo que pase. Entran los más votados. La p solo ordena los que tienen modelo. El objetivo es 4 a 8 picks, o todos si hay menos.
+4. Ronda 4: cada rol revisa. El escéptico no veta: propone cambiar un pick por otro de la lista. Se aplica si otra IA lo apoya o si el reemplazo está en la entrada.
+5. Ronda 5: el Jefe entrega la combinada final (picks, cuotas y cuota total) con un comentario corto de riesgo. Siempre la manda.
 
 Esa es la **combinada final**. Las rondas 1 y 2 tienen 40 s para que OpenRouter alcance a responder. Si no contesta en una ronda, las otras siguen.
 

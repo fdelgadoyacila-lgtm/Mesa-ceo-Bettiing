@@ -305,30 +305,27 @@ def _texto_propuesta(p):
 
 def _mensajes(proveedor, ronda, catalogo, contexto, propia, ajenas, extra=""):
     rol = _rol(proveedor["clave"])
-    umbral, nota_umbral = resolver_umbral(catalogo)
     sistema = (
-        f"Eres {rol['nombre']} en {config.NOMBRE_MESA}. Simulación: no apuestes.\n"
+        f"Eres {rol['nombre']} en {config.NOMBRE_MESA}. El programa no coloca la apuesta.\n"
         f"{rol['enfoque']}\n"
         "Usa solo los datos del mensaje. No inventes estadísticas, fuentes ni cuotas.\n"
         "Responde en español, solo con un objeto JSON, sin markdown.\n"
-        "La mesa arma una combinada de varios partidos, nunca una sola jugada.\n"
-        "Incluye SOLO selecciones que apoyas. No incluyas un pick de valor negativo.\n"
-        f"Cada pick debe tener p >= {umbral:.0%} según el modelador. "
-        "Objetivo: mínimo 4 picks, idealmente de 5 a 8, solo entre los que cumplen ese umbral.\n"
-        "La probabilidad conjunta y la cuota total se informan; no sirven para dejar picks fuera.\n"
+        "La mesa arma una combinada de varios partidos.\n"
+        "Incluye los picks que apoyas. Un pick sin p del modelador también puede entrar.\n"
+        "No incluyas un pick de valor negativo.\n"
         "Analizas toda la combinada. En la ronda 2 argumenta desde tu rol "
-        "(de_acuerdo o en_desacuerdo). Si solo adviertes, no vetas.\n"
+        "(de_acuerdo o en_desacuerdo). El escéptico no veta: propone cambios.\n"
         'Esquema: {"combinada":["id"],"razones":{"id":"motivo breve"},'
-        '"nota_minimos":"","argumentos":[{"id":"id","postura":"de_acuerdo","motivo":"..."}]}'
+        '"argumentos":[{"id":"id","postura":"de_acuerdo","motivo":"..."}],'
+        '"cambios":[{"quitar":"id","poner":"id","motivo":"..."}],'
+        '"comentario_riesgo":""}'
     )
     mesa = _texto_mesa(catalogo, contexto)
     previo = extra or ""
     if ronda == 1:
         usuario = (
-            "RONDA 1. Parlay propio. Arma TU combinada de varios partidos, nunca una sola jugada. "
-            f"Elige solo picks con p >= {umbral:.0%}. Mínimo 4, idealmente 5 a 8. "
-            "Incluye probabilidad_conjunta y cuota_total como información.\n"
-            + nota_umbral + "\n"
+            "RONDA 1. Saca tu mejor parte de la combinada: los picks que más te convencen. "
+            "Si un pick no tiene estimación del modelador, puedes elegirlo con tu criterio.\n"
             + mesa
         )
     elif ronda == 2:
@@ -340,22 +337,22 @@ def _mensajes(proveedor, ronda, catalogo, contexto, propia, ajenas, extra=""):
         )
     elif ronda == 3:
         usuario = (
-            "RONDA 3. Acuerdo. Visto el debate, entrega tu combinada final. "
-            "Solo picks que apoyas.\n"
+            "RONDA 3. Acuerdo. Entrega tu combinada final con los picks que apoyas. "
+            "La mesa armará una combinada pase lo que pase.\n"
             + mesa + "\n" + previo
         )
     elif ronda == 4:
         usuario = (
             f"RONDA 4. Revisión por rol ({rol['nombre']}). "
-            "Mira solo lo que te toca: fútbol, básquet, o avisos del escéptico. "
-            "El escéptico no veta. Di revision ok u objecion concreta en objeciones.\n"
+            "No elimines picks. Si propones un cambio, usa cambios con quitar y poner: "
+            "otro pick de la lista, o una línea más segura o con mejor cuota. "
+            "El escéptico sugiere; no veta.\n"
             + mesa + "\n" + previo
         )
     else:
         usuario = (
-            "RONDA 5. Eres el Jefe de Mesa. Lee la combinada acordada y las revisiones. "
-            "Responde veredicto APRUEBO o NO APRUEBO, un motivo breve y quitar "
-            "solo con ids que tuvieron una objeción concreta.\n"
+            "RONDA 5. Eres el Jefe de Mesa. Entrega SIEMPRE la combinada final "
+            "(los ids de la lista) y un comentario_riesgo corto. No la rechaces.\n"
             + previo
         )
     return [
@@ -419,7 +416,12 @@ def interpretar_respuesta(texto, ids_validos):
         "ids_ignorados": ignorados,
         "objeciones": _objeciones_validas(obj.get("objeciones"), ids_validos),
         "quitar": _ids_validos_en(obj.get("quitar"), ids_validos),
+        "cambios": _cambios_validos(obj.get("cambios"), ids_validos),
     }
+    for campo in ("comentario_riesgo", "comentario"):
+        if isinstance(obj.get(campo), str) and obj[campo].strip():
+            salida["comentario_riesgo"] = _corto(obj[campo], 400)
+            break
     veredicto = obj.get("veredicto")
     if isinstance(veredicto, str):
         limpio = veredicto.strip().upper()
@@ -446,6 +448,33 @@ def _ids_validos_en(cruda, ids_validos):
         if ident in ids_validos and ident not in vistos:
             vistos.append(ident)
     return vistos
+
+
+def _cambios_validos(cruda, ids_validos):
+    if not isinstance(cruda, list):
+        return []
+    salida = []
+    vistos = set()
+    for item in cruda:
+        if not isinstance(item, dict):
+            continue
+        quitar = _como_id(item.get("quitar") or item.get("id"))
+        poner = _como_id(item.get("poner") or item.get("por"))
+        if poner not in ids_validos:
+            continue
+        if quitar and quitar not in ids_validos:
+            continue
+        clave = (quitar, poner)
+        if clave in vistos:
+            continue
+        vistos.add(clave)
+        motivo = item.get("motivo")
+        salida.append({
+            "quitar": quitar or "",
+            "poner": poner,
+            "motivo": _corto(motivo) if isinstance(motivo, str) else "",
+        })
+    return salida
 
 
 def _objeciones_validas(cruda, ids_validos):
@@ -768,11 +797,8 @@ def armar_consenso(catalogo, listas):
 
 
 def cerrar_acuerdo(catalogo, listas_r3, votos_previos=None):
-    """Mayoría de la ronda 3, solo picks con p >= umbral, y al menos 3 si hay votos previos."""
-    umbral, nota_umbral = resolver_umbral(catalogo)
+    """Picks más votados. La p solo ordena; un pick sin modelo no se excluye. Nunca vacía."""
     previos = votos_previos or {}
-    por_id = {s["id"]: s for s in catalogo}
-    orden = {s["id"]: i for i, s in enumerate(catalogo)}
     consenso = armar_consenso(catalogo, listas_r3)
     if consenso is None:
         consenso = {
@@ -783,70 +809,84 @@ def cerrar_acuerdo(catalogo, listas_r3, votos_previos=None):
             "relleno": [],
             "nota_minimos": "",
         }
+    votos = {s["id"]: consenso["votos"].get(s["id"], 0) + previos.get(s["id"], 0) for s in catalogo}
 
-    def pasa(ident):
-        p = _probabilidad(por_id[ident]) if ident in por_id else None
-        return p is not None and p + 1e-12 >= umbral
+    def clave(s):
+        p = _probabilidad(s)
+        return (-votos.get(s["id"], 0), 0 if p is not None else 1, -(p or 0.0), s["id"])
 
-    mayoria = [ident for ident in consenso["ids"] if pasa(ident)]
-    descartes = []
-    for ident in consenso["ids"]:
-        if pasa(ident):
-            continue
-        descartes.append({
-            "id": ident,
-            "p": _probabilidad(por_id[ident]) if ident in por_id else None,
-            "motivo": f"p bajo el umbral por pick ({umbral:.0%})",
-        })
-
-    ids = list(mayoria)
+    ordenados = sorted(catalogo, key=clave)
+    n = len(ordenados)
     relleno = []
-    if len(ids) < config.MIN_PICKS_ACUERDO:
-        candidatos = []
-        for s in catalogo:
-            ident = s["id"]
-            if ident in ids or previos.get(ident, 0) < 1 or not pasa(ident):
-                continue
-            candidatos.append(s)
-        candidatos.sort(key=lambda s: (-_probabilidad(s), -previos.get(s["id"], 0), s["id"]))
-        for s in candidatos:
-            if len(ids) >= config.MIN_PICKS_ACUERDO:
-                break
-            ids.append(s["id"])
-            relleno.append({
-                "id": s["id"],
-                "motivo": "completa hasta 3 con voto en las rondas 1 o 2 y p sobre el umbral",
-            })
-
-    nota = ""
-    if len(ids) == 1:
-        nota = (
-            "No se deja la combinada en un solo pick: "
-            "no hay otra selección con voto en las rondas 1 o 2 y p sobre el umbral."
-        )
+    if n == 0:
         ids = []
-    elif len(ids) < config.MIN_PICKS_ACUERDO:
-        if ids:
-            nota = (
-                f"Quedan {len(ids)} selecciones con p >= {umbral:.0%} y con voto. "
-                "No hay una tercera."
-            )
+        nota = ""
+    elif n < 4:
+        ids = [s["id"] for s in ordenados]
+        nota = f"Hay {n} selecciones en la entrada; la combinada las usa todas."
+    else:
+        con_voto = [s for s in ordenados if votos.get(s["id"], 0) > 0]
+        if len(con_voto) >= 4:
+            ids = [s["id"] for s in con_voto[:8]]
+            nota = ""
         else:
-            nota = f"Ninguna selección con voto llega al umbral por pick ({umbral:.0%})."
-
-    ids.sort(key=lambda ident: orden.get(ident, 10**9))
+            ids = [s["id"] for s in ordenados[:4]]
+            nota = "Se completa hasta 4. La p del modelador solo ordena; no excluye."
+            for ident in ids:
+                if votos.get(ident, 0) == 0:
+                    relleno.append({"id": ident, "motivo": "entra para no dejar la combinada corta"})
+    sin_modelo = [s["id"] for s in catalogo if _probabilidad(s) is None and s["id"] in ids]
     consenso.update({
         "ids": ids,
-        "ids_mayoria": mayoria,
+        "votos": votos,
+        "ids_mayoria": list(consenso.get("por_mayoria") or []),
         "relleno": relleno,
-        "descartes": descartes,
-        "umbral_pick": umbral,
-        "nota_umbral": nota_umbral,
+        "descartes": [],
+        "sin_modelo": sin_modelo,
+        "nota_umbral": (
+            "La p del modelador solo ordena los picks que tienen estimación. "
+            "Un pick sin modelo entra igual y se marca sin modelo."
+        ),
         "nota_minimos": nota,
         "probabilidad_conjunta": _producto_conocido(catalogo, ids) if ids else None,
         "cuota_informativa": _cuota_producto(catalogo, ids) if ids else None,
     })
     return consenso
+
+
+def aplicar_sugerencias(catalogo, ids, ronda4):
+    """Aplica un cambio si otra IA lo apoya o si el reemplazo está en la entrada."""
+    validos = {s["id"] for s in catalogo}
+    grupos = {}
+    for p in ronda4 or []:
+        if not p.get("valido"):
+            continue
+        for cam in p.get("cambios") or []:
+            quitar = cam.get("quitar") or ""
+            poner = cam.get("poner")
+            if poner not in validos:
+                continue
+            if quitar and quitar not in validos:
+                continue
+            grupos.setdefault((quitar, poner), []).append(p.get("nombre") or p.get("clave") or "")
+    actuales = list(ids)
+    aplicados = []
+    for (quitar, poner), quienes in grupos.items():
+        en_lista = poner in validos
+        if len(quienes) < 2 and not en_lista:
+            continue
+        if quitar and quitar not in actuales:
+            continue
+        if poner in actuales:
+            continue
+        if quitar:
+            actuales = [poner if ident == quitar else ident for ident in actuales]
+        else:
+            actuales.append(poner)
+        aplicados.append({"quitar": quitar, "poner": poner, "apoyo": quienes, "motivo": "cambio aplicado"})
+    if not actuales and catalogo:
+        actuales = [catalogo[0]["id"]]
+    return actuales, aplicados
 
 
 def _cuota_producto(catalogo, ids):
@@ -990,6 +1030,7 @@ def _detalle(catalogo, ids, votos):
             "votos": votos.get(s["id"], 0),
             "valor_modelador": s["valor_modelador"],
             "probabilidad_estimada": s["probabilidad_estimada"],
+            "sin_modelo": _probabilidad(s) is None,
         })
     return lineas
 
@@ -1123,6 +1164,11 @@ def ejecutar_debate(combinada, contexto, transporte=None, presupuesto=None):
     tiempos.append({"etapa": "ronda 4", "segundos": round(time.monotonic() - marca, 2)})
     tiempo_agotado = tiempo_agotado or corto
     hechas.append({"numero": 4, "titulo": "Revisión por rol", "participantes": ronda4})
+    ids_rev, aplicados = aplicar_sugerencias(catalogo, consenso.get("ids") or [], ronda4)
+    if ids_rev:
+        consenso["ids"] = ids_rev
+    consenso["cambios_aplicados"] = aplicados
+    texto_acuerdo = _texto_acuerdo(catalogo, consenso)
 
     marca = time.monotonic()
     jefe = _llamar_jefe(
@@ -1244,7 +1290,7 @@ def _llamar_jefe(disponibles, catalogo, contexto, ids_validos, pedir, reloj, pre
             respuesta = pedir(proveedor, mensajes)
             candidata = _cerrar_respuesta(proveedor, respuesta, ids_validos)
             ficha = candidata
-            if candidata.get("valido") and candidata.get("veredicto"):
+            if candidata.get("valido") and candidata.get("combinada"):
                 break
     finally:
         reloj_activo[0] = anterior
@@ -1257,38 +1303,23 @@ def _llamar_jefe(disponibles, catalogo, contexto, ids_validos, pedir, reloj, pre
 
 def _combinada_final(catalogo, consenso, ronda4, jefe):
     ids = list(consenso.get("ids") or [])
-    objetados = set()
-    for p in ronda4:
-        for obj in p.get("objeciones") or []:
-            if obj.get("id"):
-                objetados.add(obj["id"])
     participante = (jefe.get("participantes") or [None])[0] or {}
-    veredicto = participante.get("veredicto") or "NO APRUEBO"
-    motivo = participante.get("motivo") or ""
-    quitados = []
-    if participante.get("valido"):
-        for ident in participante.get("quitar") or []:
-            if ident in ids and ident in objetados:
-                ids.remove(ident)
-                quitados.append(ident)
-    nota_unica = ""
-    if len(ids) == 1:
-        nota_unica = "No se deja la combinada en un solo pick."
-        ids = []
+    if participante.get("valido") and participante.get("combinada"):
+        ids = list(participante["combinada"])
+    if not ids and catalogo:
+        ids = [s["id"] for s in catalogo[:8]]
+    comentario = participante.get("comentario_riesgo") or participante.get("motivo") or ""
     prod = _producto_conocido(catalogo, ids) if ids else None
-    recomendada = veredicto == "APRUEBO" and len(ids) >= 2
     return {
         "ids": ids,
         "probabilidad_conjunta": prod,
         "cuota_informativa": _cuota_producto(catalogo, ids) if ids else None,
-        "veredicto_jefe": veredicto,
-        "motivo_jefe": motivo,
-        "recomendada": recomendada,
+        "comentario_riesgo": comentario,
         "modelo_jefe": participante.get("modelo"),
-        "quitados": quitados,
-        "descartes": consenso.get("descartes") or [],
+        "cambios_aplicados": consenso.get("cambios_aplicados") or [],
+        "sin_modelo": [s["id"] for s in catalogo if _probabilidad(s) is None and s["id"] in ids],
         "nota_umbral": consenso.get("nota_umbral") or "",
-        "nota_minimos": nota_unica or consenso.get("nota_minimos") or "",
+        "nota_minimos": consenso.get("nota_minimos") or "",
     }
 
 
@@ -1802,19 +1833,18 @@ def _empaquetar_simulado(clave, ids, catalogo, ronda, ronda1):
         "argumentos": argumentos,
         "probabilidad_conjunta": _producto_conocido(catalogo, ids),
     }
-    if ronda == 4:
-        salida["revision"] = "ok"
-        salida["objeciones"] = []
-        if rol["nombre"] == "El Escéptico":
-            salida["argumentos"] = [{
-                "id": ident,
-                "postura": "de_acuerdo",
-                "motivo": "Aviso, no veto: no veo un riesgo nuevo en el dato de la mesa.",
-            } for ident in ids[:4]]
+    if ronda == 4 and rol["nombre"] == "El Escéptico" and len(catalogo) >= 2 and ids:
+        otro = next((s["id"] for s in catalogo if s["id"] not in ids), None)
+        if otro:
+            salida["cambios"] = [{
+                "quitar": ids[-1],
+                "poner": otro,
+                "motivo": "Cambio sugerido: otro pick de la lista, sin vetar.",
+            }]
     if ronda == 5:
-        salida["veredicto"] = "APRUEBO" if ids else "NO APRUEBO"
-        salida["motivo"] = "La combinada acordada tiene apoyo de la mesa." if ids else "No quedó una combinada."
-        salida["quitar"] = []
+        salida["combinada"] = [s["id"] for s in catalogo] or ids
+        salida["comentario_riesgo"] = "Riesgo corto: la combinada sale de los picks más votados."
+        salida.pop("veredicto", None)
     return salida
 
 
@@ -1878,15 +1908,12 @@ def mostrar_debate(debate):
 
     final = debate.get("combinada_final") or {}
     print("\n========== COMBINADA FINAL ==========")
-    veredicto = final.get("veredicto_jefe") or "NO APRUEBO"
-    print(f"Veredicto del Jefe: {veredicto}")
-    if final.get("motivo_jefe"):
-        print(final["motivo_jefe"])
     if final.get("modelo_jefe"):
-        print(f"Modelo del Jefe: {final['modelo_jefe']}")
-    if not final.get("recomendada"):
-        print("NO APRUEBO")
-        print("No se presenta como recomendada.")
+        print(f"Jefe: {final['modelo_jefe']}")
+    if final.get("comentario_riesgo"):
+        print(final["comentario_riesgo"])
+    for cam in final.get("cambios_aplicados") or []:
+        print(f"Cambio: {cam.get('quitar')} por {cam.get('poner')}")
     _imprimir_boleto(final)
     if final.get("probabilidad_conjunta") is not None:
         print(f"Probabilidad conjunta (modelador): {final['probabilidad_conjunta']:.2%}")
@@ -1900,7 +1927,6 @@ def mostrar_debate(debate):
     else:
         print("No se armó la combinada normal.")
     _imprimir_boleto(normal)
-    print("Esto es una simulación. No es una apuesta real.")
 
 
 def _imprimir_participantes(debate):
@@ -1959,9 +1985,10 @@ def _imprimir_boleto(boleto):
     for n, s in enumerate(detalle, 1):
         valor = s.get("valor_modelador")
         valor_txt = f"{valor:+.2%}" if isinstance(valor, (int, float)) else "sin dato"
+        marca = " sin modelo" if s.get("sin_modelo") or s.get("probabilidad_estimada") is None else ""
         print(
             f"{n}. [{s['id']}] {s['deporte']} — {s['partido']} — {s['pick']} "
-            f"@ {s['cuota']:.2f}  votos {s.get('votos', 0)}  valor {valor_txt}"
+            f"@ {s['cuota']:.2f}  votos {s.get('votos', 0)}  valor {valor_txt}{marca}"
         )
     if boleto.get("cuota_total") is not None:
         print(f"Cuota combinada: {boleto['cuota_total']:.2f}")

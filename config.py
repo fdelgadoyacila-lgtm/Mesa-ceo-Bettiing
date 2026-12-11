@@ -160,7 +160,8 @@ ROLES_DEBATE = {
         "nombre": "El Escéptico",
         "enfoque": (
             "Buscas riesgos, picks débiles y cuotas que no cuadran con los datos. "
-            "Solo adviertes: no vetas. Igual propones una combinada completa."
+            "No vetas ni quitas picks: propones cambiar uno por otro de la lista, "
+            "o una línea más segura o con mejor cuota. Igual propones una combinada completa."
         ),
     },
 }

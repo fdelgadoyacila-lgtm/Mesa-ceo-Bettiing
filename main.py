@@ -99,7 +99,6 @@ def mostrar_informe(contexto):
 
     print(f"\nCuota combinada: {contexto['cuota_total']:.2f}")
     print(f"VEREDICTO: {contexto['veredicto']}")
-    print("Esto es una simulación. No es una apuesta real.")
 
 
 def datos_para_informe(datos):
@@ -127,7 +126,7 @@ def guardar_informe(combinada, contexto, datos):
     informe = {
         "mesa": NOMBRE_MESA,
         "fecha": ahora.isoformat(timespec="seconds"),
-        "modo": "simulación",
+        "modo": "analisis",
         "combinada": combinada,
         "cuota_total": round(contexto["cuota_total"], 4),
         "prob_combinada_estimada": contexto.get("prob_combinada"),

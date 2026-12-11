@@ -19,6 +19,7 @@ from debate.debate_ia import (
     _mensajes,
     _proveedores,
     armar_combinada_normal,
+    aplicar_sugerencias,
     armar_consenso,
     cerrar_acuerdo,
     clasificar_deporte,
@@ -250,17 +251,26 @@ class TestConsenso(Base):
             item("d", 1.4, prob=0.60),
         ]
         acuerdo = cerrar_acuerdo(catalogo, [["a"], ["a"]], {"a": 2, "b": 1, "c": 1, "d": 3})
-        self.assertEqual(acuerdo["ids"], ["a", "b", "c"])
-        self.assertNotIn("d", acuerdo["ids"])
-        self.assertTrue(acuerdo["relleno"])
+        self.assertEqual(acuerdo["ids"], ["a", "d", "b", "c"])
+        self.assertIn("d", acuerdo["ids"])
 
         solo = cerrar_acuerdo(
             [item("a", 1.5, prob=0.91), item("b", 1.5, prob=0.40)],
-            [["a", "b"], ["a", "b"], ["a"]],
-            {"b": 2},
+            [["a"], ["a"], ["a"]],
+            {},
         )
-        self.assertEqual(solo["ids"], [])
-        self.assertIn("un solo pick", solo["nota_minimos"])
+        self.assertEqual(solo["ids"], ["a", "b"])
+        self.assertIn("todas", solo["nota_minimos"])
+        catalogo_cambio = [item("a", 1.5, prob=0.9), item("b", 1.8, prob=0.8)]
+        nuevos, aplicados = aplicar_sugerencias(
+            catalogo_cambio,
+            ["a"],
+            [{"valido": True, "nombre": "El Escéptico", "cambios": [
+                {"quitar": "a", "poner": "b", "motivo": "mejor cuota"},
+            ]}],
+        )
+        self.assertEqual(nuevos, ["b"])
+        self.assertEqual(aplicados[0]["poner"], "b")
 
     def test_normal_elige_por_mayor_probabilidad(self):
         catalogo = [item("bajo", 2.0, prob=0.2), item("alto", 6.0, prob=0.9)]
@@ -367,15 +377,15 @@ class TestDebateFlujo(Base):
         ]
         self.assertTrue(desacuerdos)
         self.assertIn("no veto", desacuerdos[0]["motivo"])
-        self.assertEqual(resultado["consenso"]["ids"], [])
-        self.assertIn("70", resultado["consenso"]["nota_umbral"])
-        self.assertIn("umbral", resultado["consenso"]["nota_minimos"])
+        self.assertEqual(resultado["consenso"]["ids"], ["s1", "s2"])
+        self.assertEqual(resultado["consenso"]["sin_modelo"], ["s1", "s2"])
+        self.assertIn("sin modelo", resultado["consenso"]["nota_umbral"])
         self.assertFalse(resultado["combinada_normal"]["en_rango"])
         self.assertIn("Ninguna combinación entra en el rango", resultado["combinada_normal"]["mensaje"])
         self.assertEqual(resultado["combinada_normal"]["ids"], ["s1", "s2"])
-        self.assertEqual(resultado["combinada_final"]["veredicto_jefe"], "APRUEBO")
-        self.assertFalse(resultado["combinada_final"]["recomendada"])
-        self.assertEqual(resultado["combinada_final"]["ids"], [])
+        self.assertEqual(resultado["combinada_final"]["ids"], ["s1", "s2"])
+        self.assertIn("Riesgo", resultado["combinada_final"]["comentario_riesgo"])
+        self.assertNotIn("veredicto_jefe", resultado["combinada_final"])
         self.assertEqual(resultado["combinada_normal"]["veredicto"], "SIN DATOS SUFICIENTES")
         self.assertAlmostEqual(resultado["combinada_normal"]["cuota_total"], 2.96, places=2)
         self.assertNotIn("combinada_grande", resultado)
@@ -396,7 +406,8 @@ class TestDebateFlujo(Base):
         self.assertTrue(resultado["combinada_normal"]["en_rango"])
         self.assertAlmostEqual(resultado["combinada_normal"]["cuota_total"], 10.56, places=2)
         self.assertIn("entra en el rango", resultado["combinada_normal"]["mensaje"])
-        self.assertEqual(resultado["combinada_final"]["veredicto_jefe"], "APRUEBO")
+        self.assertTrue(resultado["combinada_final"]["ids"])
+        self.assertTrue(resultado["combinada_final"]["comentario_riesgo"])
 
     def test_json_invalido_no_se_atribuye_ni_se_reenvia(self):
         os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI
@@ -425,7 +436,7 @@ class TestDebateFlujo(Base):
         self.assertTrue(reenvios)
         for texto in reenvios:
             self.assertNotIn("esto no es json", texto)
-        self.assertEqual(resultado["consenso"]["ids"], [])
+        self.assertEqual(resultado["consenso"]["ids"], ["s1", "s2"])
         self.assertGreater(resultado["consenso"]["votos"].get("s1", 0), 0)
         self.assertIn("El Escéptico", {p["rol"] for p in resultado["omitidos"]})
 
@@ -486,7 +497,7 @@ class TestDebateFlujo(Base):
             sum(len(esperados(m)) for m in por_clave.values()) * 4
             + len(esperados(por_clave["groq"])) + len(esperados(por_clave["gemini"])),
         )
-        self.assertEqual(resultado["consenso"]["ids"], [])
+        self.assertEqual(resultado["consenso"]["ids"], ["s1", "s2"])
         for ronda in resultado["rondas"]:
             for p in ronda["participantes"]:
                 self.assertFalse(p["valido"])
@@ -746,7 +757,7 @@ class TestDebateFlujo(Base):
         )
         self.assertGreater(resultado["consenso"]["votos"].get("s1", 0), 0)
         self.assertEqual(resultado["consenso"]["votos"].get("s2", 0), 0)
-        self.assertNotIn("s2", resultado["consenso"]["ids"])
+        self.assertIn("s1", resultado["consenso"]["ids"])
 
     def test_429_de_modelo_gratis_pasa_al_siguiente(self):
         os.environ["GROQ_API_KEY"] = SECRETO_GROQ
@@ -842,7 +853,7 @@ class TestDebateFlujo(Base):
         self.assertTrue(resultado["tiempo_agotado"])
         self.assertIn("tiempo agotado", resultado["motivo"])
         self.assertEqual(resultado["llamadas"], 0)
-        self.assertEqual(resultado["consenso"]["ids"], [])
+        self.assertEqual(resultado["consenso"]["ids"], ["s1", "s2"])
         self.assertTrue(all(
             p.get("error") == "tiempo agotado"
             for ronda in resultado["rondas"] for p in ronda["participantes"]
@@ -875,8 +886,8 @@ class TestDebateFlujo(Base):
         self.assertTrue(all(
             p.get("error") == "tiempo agotado" for p in resultado["rondas"][1]["participantes"]
         ))
-        self.assertEqual(resultado["consenso"]["ids"], [])
-        self.assertEqual(resultado["combinada_final"]["ids"], [])
+        self.assertEqual(resultado["consenso"]["ids"], ["s1", "s2"])
+        self.assertEqual(resultado["combinada_final"]["ids"], ["s1"])
 
     def test_ruta_de_la_combinada(self):
         os.environ["COMBINADA_ENTRADA"] = "entrada/otra.json"
@@ -963,8 +974,9 @@ class TestMain(Base):
         self.assertNotIn("COMBINADA GRANDE", proc.stdout)
         self.assertIn("COMBINADA NORMAL", proc.stdout)
         self.assertIn("Ninguna combinación entra en el rango", proc.stdout)
-        self.assertIn("No es una apuesta real.", proc.stdout)
-        self.assertIn("APRUEBO", proc.stdout)
+        self.assertNotIn("simulación", proc.stdout)
+        self.assertIn("sin modelo", proc.stdout)
+        self.assertNotIn("APRUEBO", proc.stdout)
         informe = self._informe_nuevo()
         self.assertTrue(informe["debate"]["activo"])
         self.assertIn("combinada_normal", informe["debate"])
