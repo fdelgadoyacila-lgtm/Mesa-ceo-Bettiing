@@ -20,8 +20,9 @@ class Esceptico(Especialista):
             op.advertencias.append(("medio", "Con 4 o más selecciones, el margen de la casa se acumula en cada una."))
 
         eventos = {}
+        sin_cuotas = bool(contexto.get("modo_sin_cuotas"))
         for i, s in enumerate(sels):
-            if s["cuota"] > CUOTA_MAXIMA_SELECCION:
+            if not sin_cuotas and isinstance(s.get("cuota"), (int, float)) and s["cuota"] > CUOTA_MAXIMA_SELECCION:
                 op.advertencias.append(("medio", f"Selección {i + 1}: cuota {s['cuota']:.2f} por encima de {CUOTA_MAXIMA_SELECCION}."))
 
             p = probs.get(i)
@@ -30,7 +31,7 @@ class Esceptico(Especialista):
             else:
                 if p < PROB_MINIMA_SELECCION:
                     op.advertencias.append(("medio", f"Selección {i + 1}: probabilidad estimada {p:.0%}, bajo el mínimo."))
-                if p * s["cuota"] - 1 < 0:
+                if not sin_cuotas and isinstance(s.get("cuota"), (int, float)) and p * s["cuota"] - 1 < 0:
                     op.advertencias.append(("medio", f"Selección {i + 1}: la cuota paga menos de lo que vale según la estimación."))
 
             if ANALIZAR_CORRELACIONES:
@@ -41,7 +42,7 @@ class Esceptico(Especialista):
                     eventos[clave_evento] = i + 1
 
         ve = contexto.get("valor_esperado")
-        if ve is not None and ve < VALOR_ESPERADO_MINIMO:
+        if not sin_cuotas and ve is not None and ve < VALOR_ESPERADO_MINIMO:
             op.advertencias.append(("alto", f"Valor esperado {ve:+.2%}, bajo el mínimo de {VALOR_ESPERADO_MINIMO:+.0%}."))
 
         op.resumen = f"{len(op.advertencias)} advertencias. No veta: la decisión es del Jefe."

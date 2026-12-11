@@ -30,7 +30,10 @@ Desde la carpeta del proyecto:
 ```bash
 python main.py
 python main.py entrada/combinada.json
+python main.py --sin-cuotas entrada/sin_cuotas.json
 ```
+
+`--sin-cuotas`, o un archivo donde ninguna selección trae `cuota`, analiza la lista sin inventar cuotas: no hay cuota total, probabilidad implícita, valor esperado ni combinada de cuota 10–12. Si el archivo trae cuotas y no se pasa el flag, el cálculo sigue igual.
 
 La ruta también puede ir en `COMBINADA_ENTRADA`. El argumento de la línea de comandos gana.
 

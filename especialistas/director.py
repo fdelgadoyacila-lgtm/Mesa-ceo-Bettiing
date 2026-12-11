@@ -16,16 +16,20 @@ class Director:
     clave = "director"
     nombre = "Director de mesa"
 
-    def ejecutar(self, combinada, datos):
-        cuota_total = 1.0
-        for s in combinada["selecciones"]:
-            cuota_total *= s["cuota"]
+    def ejecutar(self, combinada, datos, modo_sin_cuotas=False):
+        cuota_total = None
+        if not modo_sin_cuotas:
+            cuota_total = 1.0
+            for s in combinada["selecciones"]:
+                cuota_total *= s["cuota"]
 
         contexto = {
             "datos": datos,
             "probabilidades": {},
             "opiniones": [],
             "cuota_total": cuota_total,
+            "valor_esperado": None,
+            "modo_sin_cuotas": bool(modo_sin_cuotas),
         }
 
         for Clase in ORDEN:

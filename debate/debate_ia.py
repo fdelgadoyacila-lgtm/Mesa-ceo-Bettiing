@@ -218,23 +218,43 @@ def _opinion_a_dict(op):
     return None
 
 
-def _linea_seleccion(s):
+def _sin_cuotas(contexto):
+    return bool((contexto or {}).get("modo_sin_cuotas"))
+
+
+_AVISO_SIN_CUOTAS = (
+    "NO hay cuotas. No menciones ni filtres por valor esperado, cuota implícita ni valor negativo. "
+    "Evalúa cada pick solo por probabilidad deportiva real, solidez del mercado, "
+    "correlación entre jugadas y discrepancias."
+)
+
+
+def _linea_seleccion(s, sin_cuotas=False):
     prob = s.get("probabilidad_estimada")
     valor = s.get("valor_modelador")
     cuota = s.get("cuota")
     p = f"{prob:.0%}" if isinstance(prob, (int, float)) and not isinstance(prob, bool) else "-"
-    v = f"{valor:+.0%}" if isinstance(valor, (int, float)) and not isinstance(valor, bool) else "-"
-    c = f"{cuota:.2f}" if isinstance(cuota, (int, float)) and not isinstance(cuota, bool) else "-"
     partido = _corto(s.get("evento") or "", 80)
     pick = _corto(s.get("seleccion") or "", 40)
+    if sin_cuotas:
+        return f"{s['id']} | {s.get('deporte') or ''} | {partido} | {pick} | sin cuota | p={p} | {_forma(s.get('datos'))}"
+    v = f"{valor:+.0%}" if isinstance(valor, (int, float)) and not isinstance(valor, bool) else "-"
+    c = f"{cuota:.2f}" if isinstance(cuota, (int, float)) and not isinstance(cuota, bool) else "-"
     return f"{s['id']} | {s.get('deporte') or ''} | {partido} | {pick} | {c} | p={p} | v={v} | {_forma(s.get('datos'))}"
 
 
 def _texto_mesa(catalogo, contexto):
-    lineas = [
-        "Selecciones (id | deporte | partido | pick | cuota | prob | valor | forma):",
-    ]
-    lineas.extend(_linea_seleccion(s) for s in catalogo)
+    sin = _sin_cuotas(contexto)
+    if sin:
+        lineas = [
+            "Selecciones (id | deporte | partido | pick | sin cuota | prob | forma):",
+            _AVISO_SIN_CUOTAS,
+        ]
+    else:
+        lineas = [
+            "Selecciones (id | deporte | partido | pick | cuota | prob | valor | forma):",
+        ]
+    lineas.extend(_linea_seleccion(s, sin) for s in catalogo)
     opiniones = []
     for op in contexto.get("opiniones") or []:
         d = _opinion_a_dict(op)
@@ -247,11 +267,13 @@ def _texto_mesa(catalogo, contexto):
     prob = contexto.get("prob_combinada")
     ve = contexto.get("valor_esperado")
     bits = []
-    if isinstance(cuota, (int, float)) and not isinstance(cuota, bool):
+    if sin:
+        bits.append("sin cuota")
+    elif isinstance(cuota, (int, float)) and not isinstance(cuota, bool):
         bits.append(f"cuota {cuota:.2f}")
     if isinstance(prob, (int, float)) and not isinstance(prob, bool):
         bits.append(f"p {prob:.2%}")
-    if isinstance(ve, (int, float)) and not isinstance(ve, bool):
+    if not sin and isinstance(ve, (int, float)) and not isinstance(ve, bool):
         bits.append(f"valor {ve:+.2%}")
     if contexto.get("veredicto"):
         bits.append(f"jefe {contexto['veredicto']}")
@@ -305,6 +327,7 @@ def _texto_propuesta(p):
 
 def _mensajes(proveedor, ronda, catalogo, contexto, propia, ajenas, extra=""):
     rol = _rol(proveedor["clave"])
+    sin = _sin_cuotas(contexto)
     sistema = (
         f"Eres {rol['nombre']} en {config.NOMBRE_MESA}. El programa no coloca la apuesta.\n"
         f"{rol['enfoque']}\n"
@@ -312,8 +335,8 @@ def _mensajes(proveedor, ronda, catalogo, contexto, propia, ajenas, extra=""):
         "Responde en español, solo con un objeto JSON, sin markdown.\n"
         "La mesa arma una combinada de varios partidos.\n"
         "Incluye los picks que apoyas. Un pick sin p del modelador también puede entrar.\n"
-        "No incluyas un pick de valor negativo.\n"
-        "Analizas toda la combinada. En la ronda 2 argumenta desde tu rol "
+        + (_AVISO_SIN_CUOTAS + "\n" if sin else "No incluyas un pick de valor negativo.\n")
+        + "Analizas toda la combinada. En la ronda 2 argumenta desde tu rol "
         "(de_acuerdo o en_desacuerdo). El escéptico no veta: propone cambios.\n"
         'Esquema: {"combinada":["id"],"razones":{"id":"motivo breve"},'
         '"argumentos":[{"id":"id","postura":"de_acuerdo","motivo":"..."}],'
@@ -322,37 +345,48 @@ def _mensajes(proveedor, ronda, catalogo, contexto, propia, ajenas, extra=""):
     )
     mesa = _texto_mesa(catalogo, contexto)
     previo = extra or ""
+    aviso = (_AVISO_SIN_CUOTAS + "\n") if sin else ""
     if ronda == 1:
         usuario = (
-            "RONDA 1. Saca tu mejor parte de la combinada: los picks que más te convencen. "
+            aviso
+            + "RONDA 1. Saca tu mejor parte de la combinada: los picks que más te convencen. "
             "Si un pick no tiene estimación del modelador, puedes elegirlo con tu criterio.\n"
             + mesa
         )
     elif ronda == 2:
         usuario = (
-            "RONDA 2. Debate cruzado. Ves los parleys de los otros. "
+            aviso
+            + "RONDA 2. Debate cruzado. Ves los parleys de los otros. "
             "Pick por pick, apóyalos o contradícelos. Di qué picks tuyos defenderías o soltarías. "
             "combinada = los que aún defiendes.\n"
             + mesa + "\n" + previo
         )
     elif ronda == 3:
         usuario = (
-            "RONDA 3. Acuerdo. Entrega tu combinada final con los picks que apoyas. "
+            aviso
+            + "RONDA 3. Acuerdo. Entrega tu combinada final con los picks que apoyas. "
             "La mesa armará una combinada pase lo que pase.\n"
             + mesa + "\n" + previo
         )
     elif ronda == 4:
+        aviso_rol = (
+            " El Escéptico sugiere cambios por riesgo deportivo o por un mercado más seguro, no por cuota."
+            if sin else
+            " El escéptico sugiere; no veta."
+        )
         usuario = (
-            f"RONDA 4. Revisión por rol ({rol['nombre']}). "
+            aviso
+            + f"RONDA 4. Revisión por rol ({rol['nombre']}). "
             "No elimines picks. Si propones un cambio, usa cambios con quitar y poner: "
-            "otro pick de la lista, o una línea más segura o con mejor cuota. "
-            "El escéptico sugiere; no veta.\n"
+            "otro pick de la lista, o una línea más segura."
+            + aviso_rol + "\n"
             + mesa + "\n" + previo
         )
     else:
         usuario = (
             "RONDA 5. Eres el Jefe de Mesa. Entrega SIEMPRE la combinada final "
             "(los ids de la lista) y un comentario_riesgo corto. No la rechaces.\n"
+            + (_AVISO_SIN_CUOTAS + "\n" if sin else "")
             + previo
         )
     return [
@@ -1071,7 +1105,11 @@ def evaluar_ticket(selecciones, datos_previos=None):
     ctx = Director().ejecutar(combinada, datos)
     return {
         "selecciones": selecciones,
-        "cuota_total": round(ctx["cuota_total"], 4),
+        "cuota_total": (
+            round(ctx["cuota_total"], 4)
+            if isinstance(ctx.get("cuota_total"), (int, float)) and not isinstance(ctx.get("cuota_total"), bool)
+            else None
+        ),
         "veredicto": ctx["veredicto"],
         "prob_combinada": ctx.get("prob_combinada"),
         "valor_esperado": ctx.get("valor_esperado"),
@@ -1083,6 +1121,7 @@ def ejecutar_debate(combinada, contexto, transporte=None, presupuesto=None):
     if not config.USAR_DEBATE_IA:
         return _inactivo("USAR_DEBATE_IA está desactivado.", [])
 
+    sin_cuotas = _sin_cuotas(contexto)
     catalogo = preparar_catalogo(combinada, contexto)
     if not catalogo:
         return _inactivo("La combinada no tiene selecciones para el debate.", [])
@@ -1147,10 +1186,10 @@ def ejecutar_debate(combinada, contexto, transporte=None, presupuesto=None):
         resumen = _texto_rondas(hechas)
 
     ronda3 = hechas[2]["participantes"]
-    listas = [_combinada_contada(p, catalogo) for p in ronda3 if p.get("valido")]
-    votos_r1 = _contar_votos(hechas[0]["participantes"], catalogo)
-    votos_r2 = _contar_votos(hechas[1]["participantes"], catalogo)
-    votos_r3 = _contar_votos(ronda3, catalogo)
+    listas = [_combinada_contada(p, catalogo, sin_cuotas) for p in ronda3 if p.get("valido")]
+    votos_r1 = _contar_votos(hechas[0]["participantes"], catalogo, sin_cuotas)
+    votos_r2 = _contar_votos(hechas[1]["participantes"], catalogo, sin_cuotas)
+    votos_r3 = _contar_votos(ronda3, catalogo, sin_cuotas)
     consenso = cerrar_acuerdo(catalogo, listas, _sumar_votos(votos_r1, votos_r2))
     # Los votos que se muestran son los de la ronda 3; el relleno usa las rondas 1 y 2.
     if consenso.get("votos") is not None:
@@ -1182,21 +1221,39 @@ def ejecutar_debate(combinada, contexto, transporte=None, presupuesto=None):
     final = _combinada_final(catalogo, consenso, ronda4, jefe)
     datos_previos = _datos_previos(catalogo, contexto)
     if final["ids"]:
-        ticket = evaluar_ticket(_copiar_selecciones(catalogo, final["ids"]), datos_previos)
-        final.update({
-            "detalle": _detalle(catalogo, final["ids"], consenso.get("votos") or {}),
-            "selecciones": ticket["selecciones"],
-            "cuota_total": ticket["cuota_total"],
-            "veredicto_mesa": ticket["veredicto"],
-            "prob_combinada": ticket["prob_combinada"],
-            "valor_esperado": ticket["valor_esperado"],
-        })
+        final["detalle"] = _detalle(catalogo, final["ids"], consenso.get("votos") or {})
+        if sin_cuotas:
+            final["cuota_total"] = None
+            final["valor_esperado"] = None
+            final["prob_combinada"] = None
+        else:
+            ticket = evaluar_ticket(_copiar_selecciones(catalogo, final["ids"]), datos_previos)
+            final.update({
+                "selecciones": ticket["selecciones"],
+                "cuota_total": ticket["cuota_total"],
+                "veredicto_mesa": ticket["veredicto"],
+                "prob_combinada": ticket["prob_combinada"],
+                "valor_esperado": ticket["valor_esperado"],
+            })
     else:
         final["detalle"] = []
         final["cuota_total"] = None
 
-    normal = armar_combinada_normal(catalogo, consenso.get("votos_rondas") or {})
-    if normal["ids"]:
+    if sin_cuotas:
+        normal = {
+            "en_rango": False,
+            "no_aplica": True,
+            "mensaje": "La combinada de cuota 10-12 no aplica en modo sin cuotas.",
+            "cuota_total": None,
+            "distancia": None,
+            "ids": [],
+            "metodo": None,
+            "veredicto": None,
+            "valor_esperado": None,
+        }
+    else:
+        normal = armar_combinada_normal(catalogo, consenso.get("votos_rondas") or {})
+    if not sin_cuotas and normal["ids"]:
         ticket = evaluar_ticket(_copiar_selecciones(catalogo, normal["ids"]), datos_previos)
         normal.update({
             "detalle": _detalle(catalogo, normal["ids"], consenso.get("votos") or {}),
@@ -1217,6 +1274,7 @@ def ejecutar_debate(combinada, contexto, transporte=None, presupuesto=None):
 
     resultado = {
         "activo": True,
+        "modo_sin_cuotas": sin_cuotas,
         "debate_simulado": simulado,
         "motivo": "tiempo agotado" if tiempo_agotado else "",
         "tiempo_agotado": tiempo_agotado,
@@ -1611,12 +1669,12 @@ def _valor_negativo(participante, ident):
     return False
 
 
-def _contar_votos(participantes, catalogo):
+def _contar_votos(participantes, catalogo, sin_cuotas=False):
     votos = {s["id"]: 0 for s in catalogo}
     for p in participantes:
         if not p.get("valido"):
             continue
-        for ident in _combinada_contada(p, catalogo):
+        for ident in _combinada_contada(p, catalogo, sin_cuotas):
             if ident in votos:
                 votos[ident] += 1
     return votos
@@ -1629,13 +1687,13 @@ def _sumar_votos(*mapas):
     return {clave: sum(mapa.get(clave, 0) for mapa in mapas) for clave in claves}
 
 
-def _combinada_contada(participante, catalogo):
+def _combinada_contada(participante, catalogo, sin_cuotas=False):
     """No cuenta un pick que el propio modelo marca con valor negativo, ni el exceso del tope."""
     deporte = {s["id"]: s["deporte_clave"] for s in catalogo}
     n_f = n_b = 0
     utiles = []
     for ident in participante.get("combinada") or []:
-        if _valor_negativo(participante, ident):
+        if not sin_cuotas and _valor_negativo(participante, ident):
             continue
         clave = deporte.get(ident)
         if clave == "futbol":
@@ -1986,12 +2044,19 @@ def _imprimir_boleto(boleto):
         valor = s.get("valor_modelador")
         valor_txt = f"{valor:+.2%}" if isinstance(valor, (int, float)) else "sin dato"
         marca = " sin modelo" if s.get("sin_modelo") or s.get("probabilidad_estimada") is None else ""
+        cuota = s.get("cuota")
+        if isinstance(cuota, (int, float)) and not isinstance(cuota, bool):
+            cuota_txt = f"{cuota:.2f}"
+        else:
+            cuota_txt = "sin cuota"
         print(
             f"{n}. [{s['id']}] {s['deporte']} — {s['partido']} — {s['pick']} "
-            f"@ {s['cuota']:.2f}  votos {s.get('votos', 0)}  valor {valor_txt}{marca}"
+            f"@ {cuota_txt}  votos {s.get('votos', 0)}  valor {valor_txt}{marca}"
         )
-    if boleto.get("cuota_total") is not None:
+    if isinstance(boleto.get("cuota_total"), (int, float)) and not isinstance(boleto.get("cuota_total"), bool):
         print(f"Cuota combinada: {boleto['cuota_total']:.2f}")
+    elif boleto.get("detalle"):
+        print("Cuota combinada: sin cuota")
     if boleto.get("veredicto"):
         print(f"Veredicto del Jefe: {boleto['veredicto']}")
     if boleto.get("prob_combinada") is not None:

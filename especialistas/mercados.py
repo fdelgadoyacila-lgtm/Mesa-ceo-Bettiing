@@ -9,6 +9,10 @@ class Mercados(Especialista):
 
     def analizar(self, combinada, contexto):
         op = Opinion(self.clave, self.nombre)
+        if contexto.get("modo_sin_cuotas") or not isinstance(contexto.get("cuota_total"), (int, float)):
+            op.resumen = "sin cuota"
+            op.notas.append("Sin cuota: no hay probabilidad implícita ni margen de la casa.")
+            return op
 
         for i, s in enumerate(combinada["selecciones"]):
             cuota = s["cuota"]

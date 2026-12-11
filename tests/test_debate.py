@@ -30,7 +30,8 @@ from debate.debate_ia import (
     resolver_umbral,
     texto_de_gemini,
 )
-from main import ruta_entrada
+from especialistas.director import Director
+from main import modo_sin_cuotas, pide_sin_cuotas, ruta_entrada, validar_combinada
 from especialistas.base import Opinion
 
 CLAVES = (
@@ -930,14 +931,14 @@ class TestMain(Base):
             self.historial.write_text(self._historial, encoding="utf-8")
         super().tearDown()
 
-    def _ejecutar(self, extra):
+    def _ejecutar(self, extra, args=None):
         env = os.environ.copy()
         for clave in CLAVES + ("DEBATE_SIMULADO",):
             env.pop(clave, None)
         env.update(extra)
         env["PYTHONIOENCODING"] = "utf-8"
         return subprocess.run(
-            [sys.executable, "main.py"],
+            [sys.executable, "main.py", *(args or [])],
             cwd=RAIZ,
             env=env,
             capture_output=True,
@@ -983,6 +984,125 @@ class TestMain(Base):
         self.assertEqual(len(informe["debate"]["rondas"]), 5)
         self.assertFalse(informe["debate"]["combinada_normal"]["en_rango"])
         self.assertTrue(informe["debate"]["combinada_normal"]["veredicto"])
+
+    def test_main_sin_cuotas(self):
+        ruta = RAIZ / "entrada" / "_sin_cuotas_test.json"
+        ruta.write_text(json.dumps(_sin_cuotas_lista()), encoding="utf-8")
+        try:
+            proc = self._ejecutar({"DEBATE_SIMULADO": "1"}, ["--sin-cuotas", str(ruta)])
+        finally:
+            ruta.unlink(missing_ok=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("sin cuota", proc.stdout.lower())
+        self.assertIn("no aplica", proc.stdout)
+        self.assertNotIn(SECRETO_GEMINI, proc.stdout)
+
+
+def _sin_cuotas_lista():
+    base = {
+        "deporte": "Fútbol",
+        "evento": "A vs B",
+        "fecha": "2026-12-20",
+        "mercado": "1X2",
+        "seleccion": "A",
+    }
+    otra = dict(base)
+    otra["evento"] = "C vs D"
+    otra["seleccion"] = "C"
+    return {"selecciones": [base, otra]}
+
+
+class TestSinCuotas(Base):
+    def test_sin_cuota_en_el_archivo_activa_el_modo(self):
+        datos = _sin_cuotas_lista()
+        self.assertTrue(modo_sin_cuotas(datos, []))
+        errores, _ = validar_combinada(datos, sin_cuotas=True)
+        self.assertEqual(errores, [])
+
+    def test_con_cuotas_sigue_pidiendo_cuota(self):
+        datos = _sin_cuotas_lista()
+        for sel in datos["selecciones"]:
+            sel["cuota"] = 1.8
+        self.assertFalse(modo_sin_cuotas(datos, []))
+        self.assertTrue(modo_sin_cuotas(datos, ["--sin-cuotas"]))
+        self.assertTrue(pide_sin_cuotas(["--sin-cuotas", "entrada/x.json"]))
+        del datos["selecciones"][1]["cuota"]
+        errores, _ = validar_combinada(datos, sin_cuotas=False)
+        self.assertTrue(any("cuota" in e for e in errores))
+
+    def test_el_flag_no_pisa_la_ruta(self):
+        self.assertEqual(
+            ruta_entrada(["--sin-cuotas", "carpeta/mia.json"]).as_posix(),
+            "carpeta/mia.json",
+        )
+
+    def test_la_mesa_no_calcula_cuota_ni_valor(self):
+        ctx = Director().ejecutar(_sin_cuotas_lista(), {}, modo_sin_cuotas=True)
+        self.assertIsNone(ctx["cuota_total"])
+        self.assertIsNone(ctx["valor_esperado"])
+        self.assertEqual(ctx["veredicto"], "SIN CUOTA")
+        self.assertTrue(any("sin cuota" in op.resumen.lower() for op in ctx["opiniones"]))
+
+    def test_el_debate_no_filtra_por_valor_ni_arma_rango(self):
+        os.environ["DEBATE_SIMULADO"] = "1"
+        combinada = _sin_cuotas_lista()
+        contexto = {
+            "datos": {},
+            "probabilidades": {},
+            "opiniones": [],
+            "cuota_total": None,
+            "valor_esperado": None,
+            "veredicto": "SIN CUOTA",
+            "modo_sin_cuotas": True,
+        }
+        catalogo = preparar_catalogo(combinada, contexto)
+        texto = "\n".join(m["content"] for m in _mensajes(_proveedores()[0], 1, catalogo, contexto, None, []))
+        self.assertIn("NO hay cuotas", texto)
+        self.assertIn("probabilidad deportiva", texto)
+        self.assertIn("valor negativo", texto)
+        jefe = "\n".join(m["content"] for m in _mensajes(_proveedores()[1], 5, catalogo, contexto, None, []))
+        self.assertIn("NO hay cuotas", jefe)
+        r4 = "\n".join(m["content"] for m in _mensajes(_proveedores()[2], 4, catalogo, contexto, None, []))
+        self.assertIn("no por cuota", r4)
+        resultado = ejecutar_debate(combinada, contexto)
+        self.assertTrue(resultado["modo_sin_cuotas"])
+        self.assertIn("no aplica", resultado["combinada_normal"]["mensaje"])
+        self.assertEqual(resultado["combinada_normal"]["ids"], [])
+        self.assertIsNone(resultado["combinada_final"]["cuota_total"])
+        self.assertIsNone(resultado["combinada_final"]["valor_esperado"])
+        self.assertTrue(resultado["consenso"]["ids"])
+
+    def test_valor_negativo_no_saca_el_pick(self):
+        os.environ["GEMINI_API_KEY"] = SECRETO_GEMINI
+        os.environ["GROQ_API_KEY"] = SECRETO_GROQ
+
+        def transporte(proveedor, mensajes):
+            if proveedor["clave"] == "groq":
+                return json.dumps({
+                    "combinada": ["s1", "s2"],
+                    "razones": {"s1": "entra", "s2": "valor negativo, no lo apoyo"},
+                    "argumentos": [],
+                })
+            return json.dumps({
+                "combinada": ["s1", "s2"],
+                "razones": {"s1": "ok", "s2": "ok"},
+                "argumentos": [],
+            })
+
+        combinada = combinada_ejemplo()
+        for sel in combinada["selecciones"]:
+            sel.pop("cuota")
+        contexto = {
+            "datos": {},
+            "probabilidades": {},
+            "opiniones": [],
+            "cuota_total": None,
+            "valor_esperado": None,
+            "modo_sin_cuotas": True,
+        }
+        resultado = ejecutar_debate(combinada, contexto, transporte=transporte)
+        self.assertGreater(resultado["consenso"]["votos"].get("s2", 0), 0)
+        self.assertIn("s2", resultado["consenso"]["ids"])
 
 
 if __name__ == "__main__":

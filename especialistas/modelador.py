@@ -32,6 +32,25 @@ class Modelador(Especialista):
 
         if faltan:
             op.resumen = "No se puede modelar: faltan estimaciones para las selecciones " + ", ".join(faltan) + "."
+            if contexto.get("modo_sin_cuotas"):
+                contexto["valor_esperado"] = None
+                op.notas.append("Sin cuota: no hay valor esperado ni probabilidad implícita.")
+            return op
+
+        if contexto.get("modo_sin_cuotas"):
+            p_directa = 1.0
+            for p in [probs[i] for i in range(n)]:
+                p_directa *= p
+            contexto["prob_combinada"] = p_directa
+            contexto["valor_esperado"] = None
+            contexto["cuota_total"] = None
+            op.estimado = True
+            op.probabilidades = {"combinada": p_directa}
+            op.notas += [
+                f"Probabilidad deportiva de la combinada: {p_directa:.2%}.",
+                "Sin cuota: no hay valor esperado ni probabilidad implícita.",
+            ]
+            op.resumen = "Sin cuota: no hay valor esperado."
             return op
 
         lista = [probs[i] for i in range(n)]

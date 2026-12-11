@@ -17,6 +17,33 @@ from utilidades import a_fecha, a_numero
 CAMPOS = ["deporte", "evento", "fecha", "mercado", "seleccion", "cuota"]
 
 
+def pide_sin_cuotas(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+    return "--sin-cuotas" in argv
+
+
+def alguna_cuota(datos):
+    selecciones = datos.get("selecciones") if isinstance(datos, dict) else None
+    if not isinstance(selecciones, list):
+        return False
+    for sel in selecciones:
+        if not isinstance(sel, dict):
+            continue
+        valor = sel.get("cuota")
+        if valor is None:
+            continue
+        if isinstance(valor, str) and not valor.strip():
+            continue
+        return True
+    return False
+
+
+def modo_sin_cuotas(datos, argv=None):
+    """Sin cuotas si se pide por CLI o si ninguna selección trae cuota."""
+    return pide_sin_cuotas(argv) or not alguna_cuota(datos)
+
+
 def ruta_entrada(argv=None):
     """CLI, luego COMBINADA_ENTRADA, luego el archivo del proyecto."""
     if argv is None:
@@ -44,8 +71,9 @@ def cargar_combinada(ruta=None):
     return None
 
 
-def validar_combinada(datos):
+def validar_combinada(datos, sin_cuotas=False):
     errores, avisos = [], []
+    campos = [c for c in CAMPOS if not (sin_cuotas and c == "cuota")]
 
     if not isinstance(datos, dict):
         return ["El archivo debe ser un objeto JSON con la clave 'selecciones'."], avisos
@@ -61,7 +89,7 @@ def validar_combinada(datos):
             errores.append(f"Selección {n}: no tiene el formato de una selección.")
             continue
 
-        for campo in CAMPOS:
+        for campo in campos:
             valor = sel.get(campo)
             if valor is None or (isinstance(valor, str) and not valor.strip()):
                 errores.append(f"Selección {n}: falta '{campo}' o está vacío.")
@@ -97,7 +125,10 @@ def mostrar_informe(contexto):
         if op.fuentes:
             print("  Fuentes:", ", ".join(sorted(set(op.fuentes))))
 
-    print(f"\nCuota combinada: {contexto['cuota_total']:.2f}")
+    if contexto.get("modo_sin_cuotas") or not isinstance(contexto.get("cuota_total"), (int, float)):
+        print("\nCuota combinada: sin cuota")
+    else:
+        print(f"\nCuota combinada: {contexto['cuota_total']:.2f}")
     print(f"VEREDICTO: {contexto['veredicto']}")
 
 
@@ -128,7 +159,12 @@ def guardar_informe(combinada, contexto, datos):
         "fecha": ahora.isoformat(timespec="seconds"),
         "modo": "analisis",
         "combinada": combinada,
-        "cuota_total": round(contexto["cuota_total"], 4),
+        "modo_sin_cuotas": bool(contexto.get("modo_sin_cuotas")),
+        "cuota_total": (
+            None if not isinstance(contexto.get("cuota_total"), (int, float))
+            or isinstance(contexto.get("cuota_total"), bool)
+            else round(contexto["cuota_total"], 4)
+        ),
         "prob_combinada_estimada": contexto.get("prob_combinada"),
         "valor_esperado_estimado": contexto.get("valor_esperado"),
         "veredicto": contexto["veredicto"],
@@ -205,7 +241,10 @@ def _correr_mesa(inicio):
     if combinada is None:
         return 1
 
-    errores, avisos = validar_combinada(combinada)
+    sin_cuotas = modo_sin_cuotas(combinada)
+    if sin_cuotas:
+        print("\nModo sin cuotas: no se calculan cuota total, probabilidad implícita ni valor esperado.")
+    errores, avisos = validar_combinada(combinada, sin_cuotas=sin_cuotas)
     if errores:
         print("\nERRORES EN LA COMBINADA:")
         for e in errores:
@@ -225,7 +264,7 @@ def _correr_mesa(inicio):
     marca = _etapa(tiempos, "espn", marca)
     if presupuesto.agotado():
         print("tiempo agotado")
-    contexto = Director().ejecutar(combinada, datos)
+    contexto = Director().ejecutar(combinada, datos, modo_sin_cuotas=sin_cuotas)
     marca = _etapa(tiempos, "mesa", marca)
     if not USAR_DEBATE_IA:
         contexto["debate"] = {
